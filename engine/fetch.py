@@ -5,6 +5,7 @@
     python engine/fetch.py win64 --from FILE     use a local copy of the pinned archive
     python engine/fetch.py win64 --check-headers also fail if the staged headers differ
                                                  from core/vlc-sys/include/vlc
+    python engine/fetch.py android-x86_64        the same for an Android ABI
 
 Pins live in engine/libvlc.toml. Archives are cached by SHA-512 in
 $CONIC_LIBVLC_CACHE (default: %LOCALAPPDATA%/conic-rs/libvlc or
@@ -13,6 +14,9 @@ $CONIC_LIBVLC_CACHE (default: %LOCALAPPDATA%/conic-rs/libvlc or
     bin/      libvlc.dll, libvlccore.dll, plugins/   (what a process loads)
     lib/      libvlc.lib                            (what the linker reads)
     include/  vlc/*.h                               (the public libvlc headers)
+
+Android ABIs stage lib/libvlc.so (plugins built in), lib/libc++_shared.so when
+the build links the shared C++ runtime, and include/vlc/*.h.
 
 Needs Python 3.11+ (standard library only) and, for win64, 7-Zip: only the
 nightly's .7z carries the SDK.
@@ -27,6 +31,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import urllib.request
 from pathlib import Path
@@ -35,7 +40,7 @@ ENGINE = Path(__file__).resolve().parent
 REPO = ENGINE.parent
 DIST = ENGINE / "dist"
 BINDINGS_HEADERS = REPO / "core" / "vlc-sys" / "include" / "vlc"
-SUPPORTED = ("win64",)
+SUPPORTED = ("win64", "android-arm64-v8a", "android-x86_64")
 
 
 def cache_dir() -> Path:
@@ -146,6 +151,30 @@ def stage_win64(archive: Path, pin: dict, out: Path) -> None:
     shutil.rmtree(raw)
 
 
+def stage_android(archive: Path, pin: dict, out: Path) -> None:
+    """Stage a libvlc-android build: libvlcjni/libvlc/jni/libs/<abi>/*.so and
+    libvlcjni/vlc/include/vlc/*.h. libvlcjni.so is left out: the core hands
+    libvlc an ANativeWindow itself (libvlc_video_engine_anw)."""
+    raw = out / ".raw"
+    with tarfile.open(archive) as tar:
+        tar.extractall(raw, filter="data")
+    jni = raw / "vlc-android" / "libvlcjni"
+    libs = jni / "libvlc" / "jni" / "libs" / pin["abi"]
+    (out / "lib").mkdir(parents=True)
+    for name in ("libvlc.so", "libc++_shared.so"):
+        if (libs / name).exists():
+            (libs / name).replace(out / "lib" / name)
+    if not (out / "lib" / "libvlc.so").exists():
+        sys.exit(f"fetch: libs/{pin['abi']}/libvlc.so missing from {archive.name}")
+    headers = out / "include" / "vlc"
+    headers.mkdir(parents=True)
+    for h in (jni / "vlc" / "include" / "vlc").glob("*.h"):
+        h.replace(headers / h.name)
+    if not (headers / "libvlc.h").exists():
+        sys.exit(f"fetch: vlc/include/vlc/libvlc.h missing from {archive.name}")
+    shutil.rmtree(raw)
+
+
 def check_headers(staged: Path) -> bool:
     if not BINDINGS_HEADERS.is_dir():
         print(f"fetch: {BINDINGS_HEADERS} does not exist yet")
@@ -183,7 +212,7 @@ def main() -> None:
         tmp = DIST / f".{args.platform}.tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        stage_win64(archive, pin, tmp)
+        (stage_win64 if args.platform == "win64" else stage_android)(archive, pin, tmp)
         (tmp / "PIN").write_text(pin["sha512"] + "\n")
         shutil.rmtree(out, ignore_errors=True)
         tmp.replace(out)

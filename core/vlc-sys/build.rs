@@ -19,8 +19,11 @@ fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target = env::var("TARGET").unwrap();
 
-    let platform = match (os.as_str(), target_env.as_str(), arch.as_str()) {
-        ("windows", "msvc", "x86_64") => "win64",
+    // (staged platform, file the linker reads, library name)
+    let (platform, link_file, link_name) = match (os.as_str(), target_env.as_str(), arch.as_str()) {
+        ("windows", "msvc", "x86_64") => ("win64", "libvlc.lib", "libvlc"),
+        ("android", _, "aarch64") => ("android-arm64-v8a", "libvlc.so", "vlc"),
+        ("android", _, "x86_64") => ("android-x86_64", "libvlc.so", "vlc"),
         _ => panic!("vlc-sys: no pinned libvlc for target {target} yet (see engine/libvlc.toml)"),
     };
 
@@ -28,9 +31,9 @@ fn main() {
         .map(PathBuf::from)
         .expect("vlc-sys: LIBVLC_DIR is unset; build from core/ so .cargo/config.toml applies");
     let lib_dir = dist.join(platform).join("lib");
-    if !lib_dir.join("libvlc.lib").exists() {
+    if !lib_dir.join(link_file).exists() {
         panic!(
-            "vlc-sys: {} has no libvlc.lib; run `python engine/fetch.py {platform}` from the repo root",
+            "vlc-sys: {} has no {link_file}; run `python engine/fetch.py {platform}` from the repo root",
             lib_dir.display()
         );
     }
@@ -39,7 +42,9 @@ fn main() {
         dist.join(platform).join("PIN").display()
     );
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    println!("cargo:rustc-link-lib=dylib=libvlc");
+    println!("cargo:rustc-link-lib=dylib={link_name}");
+    // Lets dependents (core/ffi's packaging) find the staged libraries.
+    println!("cargo:lib_dir={}", lib_dir.display());
 }
 
 #[cfg(feature = "regen")]

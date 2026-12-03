@@ -26,3 +26,14 @@ vlc_commit = "b33f2002ff8167be8ac7aa132478c574324e5750"
 file = "libvlc-android-arm64-v8a-static-cpp.tar.gz"
 mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/libvlc-android-arm64-v8a-static-cpp.tar.gz"
 sha512 = "260c2c5d6eea975b6353d3a09cf78ae1ffba05255536767d9b5f55d8f5c701817933740939a04ad1b148f9f8e4ca6fc22cda78616dd4ec8578b8c1ab25e35258"
+abi = "arm64-v8a"
+
+[android-x86_64]
+# For the emulator. Same pipeline and VLC commit as android-arm64-v8a
+# (libvlc_get_changeset() reports b33f200 on the API 31 emulator); links the
+# shared C++ runtime, which is staged next to libvlc.so.
+vlc_commit = "b33f2002ff8167be8ac7aa132478c574324e5750"
+abi = "x86_64"
+file = "libvlc-android-x86_64.tar.gz"
+mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/libvlc-android-x86_64.tar.gz"
+sha512 = "d599fee033e4ec47cb4f2db277309d486db839988237dcd6cccdb838149ca5337318a85c8c2edf65eb9c9b86f57ff7f1b9e609622ab02e258cf20230708b850e"
