@@ -200,7 +200,14 @@ impl VlcEngine {
                 unsafe { sys::libvlc_media_new_location(mrl.as_ptr()) }
             }
             None => {
-                let Some(path) = item.path.to_str().and_then(|p| CString::new(p).ok()) else {
+                let Some(path) = item.path.to_str() else {
+                    return fail(&self.shared);
+                };
+                // libvlc 4 on Windows opens nothing for `C:/dir/file`, which
+                // Windows itself accepts: hand it backslashes.
+                #[cfg(windows)]
+                let path = path.replace('/', "\\");
+                let Ok(path) = CString::new(path) else {
                     return fail(&self.shared);
                 };
                 // SAFETY: path is a valid UTF-8 C string, as libvlc expects on every OS.

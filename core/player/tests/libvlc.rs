@@ -186,3 +186,18 @@ fn a_missing_file_is_an_error() {
     });
     assert!(m.error.is_some());
 }
+
+#[test]
+fn a_path_with_forward_slashes_plays() {
+    let item = fixture("two_seconds.mkv");
+    // `C:/dir/file` on Windows; unchanged elsewhere.
+    let forward = item.path.to_str().expect("UTF-8 path").replace('\\', "/");
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![MediaItem::from_path(forward)],
+        start: 0,
+    });
+    wait_for(&rx, Duration::from_secs(5), "it plays", |m| {
+        m.status == Status::Playing
+    });
+}
