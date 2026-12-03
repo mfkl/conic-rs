@@ -1,0 +1,4 @@
+/engine/dist/
+/core/target/
+/artifacts*.zip
+__pycache__/

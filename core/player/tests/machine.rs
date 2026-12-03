@@ -1,0 +1,528 @@
+//! The state machine, driven by hand: no threads, no clock, no libvlc.
+
+use player::{
+    Command, EngineEvent, EngineState, Intent, MediaItem, Msg, Player, PlayerError, Status,
+    StopReason, Timepoint, Track, TrackKind,
+};
+
+const S: i64 = 1_000_000;
+
+fn items(n: usize) -> Vec<MediaItem> {
+    (0..n)
+        .map(|i| MediaItem::from_path(format!("/media/clip{i}.mkv")))
+        .collect()
+}
+
+fn intent(p: &mut Player, intent: Intent) -> Vec<Command> {
+    p.update(Msg::Intent(intent), 0)
+}
+
+fn intent_at(p: &mut Player, intent: Intent, now_us: i64) -> Vec<Command> {
+    p.update(Msg::Intent(intent), now_us)
+}
+
+fn event(p: &mut Player, event: EngineEvent) -> Vec<Command> {
+    p.update(Msg::Engine(event), 0)
+}
+
+fn load(item: &MediaItem, generation: u64) -> Command {
+    Command::Load {
+        item: item.clone(),
+        generation,
+    }
+}
+
+/// Opens `n` items at `start` and brings the player to Playing, seekable.
+fn playing(n: usize, start: usize) -> Player {
+    let mut p = Player::new();
+    intent(
+        &mut p,
+        Intent::Open {
+            items: items(n),
+            start,
+        },
+    );
+    event(
+        &mut p,
+        EngineEvent::Capabilities {
+            seekable: true,
+            pausable: true,
+        },
+    );
+    event(&mut p, EngineEvent::State(EngineState::Playing));
+    p
+}
+
+fn eos(generation: u64) -> EngineEvent {
+    EngineEvent::MediaStopping {
+        generation: Some(generation),
+        reason: StopReason::EndOfStream,
+    }
+}
+
+fn track(kind: TrackKind, id: &str, selected: bool) -> Track {
+    Track {
+        id: id.into(),
+        kind,
+        name: None,
+        language: None,
+        description: None,
+        selected,
+    }
+}
+
+#[test]
+fn open_loads_and_plays_the_start_item() {
+    let mut p = Player::new();
+    let queue = items(3);
+    let cmds = intent(
+        &mut p,
+        Intent::Open {
+            items: queue.clone(),
+            start: 1,
+        },
+    );
+    assert_eq!(cmds, vec![load(&queue[1], 1)]);
+    assert_eq!(p.model().status, Status::Opening);
+    assert_eq!(p.model().index, Some(1));
+    assert_eq!(p.model().queue, queue);
+}
+
+#[test]
+fn open_with_an_empty_queue_does_nothing() {
+    let mut p = Player::new();
+    assert!(
+        intent(
+            &mut p,
+            Intent::Open {
+                items: vec![],
+                start: 0
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(p.model().status, Status::Idle);
+}
+
+#[test]
+fn open_clamps_the_start_index() {
+    let mut p = Player::new();
+    intent(
+        &mut p,
+        Intent::Open {
+            items: items(2),
+            start: 9,
+        },
+    );
+    assert_eq!(p.model().index, Some(1));
+}
+
+#[test]
+fn the_end_of_an_item_plays_the_next_one() {
+    let mut p = playing(3, 0);
+    assert_eq!(event(&mut p, eos(1)), vec![load(&items(3)[1], 2)]);
+    assert_eq!(p.model().index, Some(1));
+    assert_eq!(p.model().status, Status::Opening);
+}
+
+#[test]
+fn the_end_of_the_last_item_ends_without_loading() {
+    let mut p = playing(1, 0);
+    event(
+        &mut p,
+        EngineEvent::Time(Timepoint {
+            time_us: S,
+            length_us: 2 * S,
+            rate: 1.0,
+            system_date_us: Some(0),
+        }),
+    );
+    assert!(event(&mut p, eos(1)).is_empty());
+    assert_eq!(p.model().status, Status::Ended);
+    assert_eq!(p.model().timepoint, Some(Timepoint::paused(2 * S, 2 * S)));
+}
+
+#[test]
+fn a_late_stop_from_the_previous_item_is_ignored() {
+    let mut p = playing(3, 0);
+    intent(&mut p, Intent::Next);
+    assert!(event(&mut p, eos(1)).is_empty());
+    assert_eq!(p.model().index, Some(1));
+}
+
+#[test]
+fn a_stop_the_player_asked_for_is_not_an_end() {
+    let mut p = playing(3, 0);
+    let user_stop = EngineEvent::MediaStopping {
+        generation: Some(1),
+        reason: StopReason::User,
+    };
+    assert!(event(&mut p, user_stop).is_empty());
+    assert_eq!(p.model().status, Status::Playing);
+}
+
+#[test]
+fn next_and_previous_at_the_ends_send_nothing() {
+    let mut p = playing(2, 0);
+    assert!(intent(&mut p, Intent::Previous).is_empty());
+    assert_eq!(intent(&mut p, Intent::Next), vec![load(&items(2)[1], 2)]);
+    assert!(intent(&mut p, Intent::Next).is_empty());
+    assert_eq!(
+        intent(&mut p, Intent::Previous),
+        vec![load(&items(2)[0], 3)]
+    );
+}
+
+#[test]
+fn a_seek_before_the_media_can_seek_is_applied_once_it_can() {
+    let mut p = Player::new();
+    intent(
+        &mut p,
+        Intent::Open {
+            items: items(1),
+            start: 0,
+        },
+    );
+    assert!(intent(&mut p, Intent::SeekTo { time_us: 5 * S }).is_empty());
+    assert!(event(&mut p, EngineEvent::State(EngineState::Playing)).is_empty());
+    let cmds = event(
+        &mut p,
+        EngineEvent::Capabilities {
+            seekable: true,
+            pausable: true,
+        },
+    );
+    assert_eq!(
+        cmds,
+        vec![Command::SeekTo {
+            time_us: 5 * S,
+            fast: false
+        }]
+    );
+    // Applied once only.
+    assert!(
+        event(
+            &mut p,
+            EngineEvent::Capabilities {
+                seekable: true,
+                pausable: true
+            }
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_pending_seek_is_dropped_when_another_item_loads() {
+    let mut p = Player::new();
+    intent(
+        &mut p,
+        Intent::Open {
+            items: items(2),
+            start: 0,
+        },
+    );
+    intent(&mut p, Intent::SeekTo { time_us: 5 * S });
+    intent(&mut p, Intent::Next);
+    event(&mut p, EngineEvent::State(EngineState::Playing));
+    assert!(
+        event(
+            &mut p,
+            EngineEvent::Capabilities {
+                seekable: true,
+                pausable: true
+            }
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_seek_moves_the_timepoint_before_libvlc_answers() {
+    let mut p = playing(1, 0);
+    event(
+        &mut p,
+        EngineEvent::Time(Timepoint {
+            time_us: S,
+            length_us: 10 * S,
+            rate: 1.0,
+            system_date_us: Some(100),
+        }),
+    );
+    let cmds = intent_at(&mut p, Intent::SeekTo { time_us: 3 * S }, 200);
+    assert_eq!(
+        cmds,
+        vec![Command::SeekTo {
+            time_us: 3 * S,
+            fast: false
+        }]
+    );
+    let tp = p.model().timepoint.unwrap();
+    assert_eq!((tp.time_us, tp.system_date_us), (3 * S, Some(200)));
+}
+
+#[test]
+fn a_seek_is_clamped_to_the_media() {
+    let mut p = playing(1, 0);
+    event(&mut p, EngineEvent::LengthChanged { length_us: 10 * S });
+    assert_eq!(
+        intent(&mut p, Intent::SeekTo { time_us: 99 * S }),
+        vec![Command::SeekTo {
+            time_us: 10 * S,
+            fast: false
+        }]
+    );
+    assert_eq!(
+        intent(&mut p, Intent::SeekTo { time_us: -S }),
+        vec![Command::SeekTo {
+            time_us: 0,
+            fast: false
+        }]
+    );
+}
+
+#[test]
+fn seek_by_starts_from_the_current_time() {
+    let mut p = playing(1, 0);
+    event(
+        &mut p,
+        EngineEvent::Time(Timepoint {
+            time_us: S,
+            length_us: 60 * S,
+            rate: 1.0,
+            system_date_us: Some(0),
+        }),
+    );
+    let cmds = intent_at(&mut p, Intent::SeekBy { delta_us: 10 * S }, 2 * S);
+    assert_eq!(
+        cmds,
+        vec![Command::SeekTo {
+            time_us: 13 * S,
+            fast: false
+        }]
+    );
+}
+
+#[test]
+fn a_seek_while_paused_keeps_the_clock_stopped() {
+    let mut p = playing(1, 0);
+    event(&mut p, EngineEvent::State(EngineState::Paused));
+    intent_at(&mut p, Intent::SeekTo { time_us: 3 * S }, 500);
+    assert_eq!(p.model().timepoint.unwrap().system_date_us, None);
+}
+
+#[test]
+fn play_pause_follows_the_engine_state() {
+    let mut p = playing(1, 0);
+    assert_eq!(intent(&mut p, Intent::PlayPause), vec![Command::Pause]);
+    assert_eq!(
+        p.model().status,
+        Status::Playing,
+        "the engine reports the pause"
+    );
+    event(&mut p, EngineEvent::State(EngineState::Paused));
+    assert_eq!(p.model().status, Status::Paused);
+    assert_eq!(intent(&mut p, Intent::PlayPause), vec![Command::Resume]);
+}
+
+#[test]
+fn play_pause_does_nothing_on_a_live_stream_that_cannot_pause() {
+    let mut p = playing(1, 0);
+    event(
+        &mut p,
+        EngineEvent::Capabilities {
+            seekable: false,
+            pausable: false,
+        },
+    );
+    assert!(intent(&mut p, Intent::PlayPause).is_empty());
+}
+
+#[test]
+fn play_pause_after_the_end_replays_the_current_item() {
+    let mut p = playing(1, 0);
+    event(&mut p, eos(1));
+    assert_eq!(
+        intent(&mut p, Intent::PlayPause),
+        vec![load(&items(1)[0], 2)]
+    );
+}
+
+#[test]
+fn an_engine_error_keeps_the_queue() {
+    let mut p = playing(3, 1);
+    event(
+        &mut p,
+        EngineEvent::MediaStopping {
+            generation: Some(1),
+            reason: StopReason::Error,
+        },
+    );
+    let m = p.model();
+    assert_eq!(m.status, Status::Error);
+    assert_eq!(
+        m.error,
+        Some(PlayerError::Playback {
+            title: "clip1".into()
+        })
+    );
+    assert_eq!((m.queue.len(), m.index), (3, Some(1)));
+}
+
+#[test]
+fn the_clock_freezes_where_it_paused() {
+    let mut p = playing(1, 0);
+    event(
+        &mut p,
+        EngineEvent::Time(Timepoint {
+            time_us: S,
+            length_us: 10 * S,
+            rate: 1.0,
+            system_date_us: Some(0),
+        }),
+    );
+    event(
+        &mut p,
+        EngineEvent::TimePaused {
+            system_date_us: S / 2,
+        },
+    );
+    assert_eq!(
+        p.model().timepoint,
+        Some(Timepoint::paused(S + S / 2, 10 * S))
+    );
+}
+
+#[test]
+fn track_changes_refresh_the_track_lists() {
+    let mut p = playing(1, 0);
+    assert_eq!(
+        event(&mut p, EngineEvent::TracksDirty),
+        vec![Command::RefreshTracks]
+    );
+    let audio = vec![
+        track(TrackKind::Audio, "audio/0", true),
+        track(TrackKind::Audio, "audio/1", false),
+    ];
+    let subtitle = vec![track(TrackKind::Subtitle, "spu/0", false)];
+    event(
+        &mut p,
+        EngineEvent::Tracks {
+            audio: audio.clone(),
+            subtitle: subtitle.clone(),
+        },
+    );
+    assert_eq!(
+        (&p.model().audio_tracks, &p.model().subtitle_tracks),
+        (&audio, &subtitle)
+    );
+}
+
+#[test]
+fn selecting_tracks() {
+    let mut p = playing(1, 0);
+    let audio = vec![
+        track(TrackKind::Audio, "audio/0", true),
+        track(TrackKind::Audio, "audio/1", false),
+    ];
+    let subtitle = vec![track(TrackKind::Subtitle, "spu/0", true)];
+    event(&mut p, EngineEvent::Tracks { audio, subtitle });
+
+    assert_eq!(
+        intent(
+            &mut p,
+            Intent::SelectAudio {
+                id: "audio/1".into()
+            }
+        ),
+        vec![Command::SelectTrack {
+            kind: TrackKind::Audio,
+            id: "audio/1".into()
+        }]
+    );
+    assert!(
+        intent(
+            &mut p,
+            Intent::SelectAudio {
+                id: "audio/7".into()
+            }
+        )
+        .is_empty(),
+        "unknown id"
+    );
+    assert_eq!(
+        intent(&mut p, Intent::SelectSubtitle { id: None }),
+        vec![Command::UnselectTracks {
+            kind: TrackKind::Subtitle
+        }]
+    );
+}
+
+#[test]
+fn loading_another_item_clears_the_previous_media_state() {
+    let mut p = playing(2, 0);
+    event(
+        &mut p,
+        EngineEvent::Tracks {
+            audio: vec![track(TrackKind::Audio, "audio/0", true)],
+            subtitle: vec![],
+        },
+    );
+    event(&mut p, EngineEvent::LengthChanged { length_us: 10 * S });
+    intent(&mut p, Intent::Next);
+    let m = p.model();
+    assert!(m.audio_tracks.is_empty() && m.timepoint.is_none() && !m.seekable);
+}
+
+mod timepoint {
+    use super::*;
+
+    #[test]
+    fn advances_with_the_rate() {
+        let tp = Timepoint {
+            time_us: 10 * S,
+            length_us: 60 * S,
+            rate: 2.0,
+            system_date_us: Some(100 * S),
+        };
+        assert_eq!(tp.time_at(101 * S), 12 * S);
+        assert_eq!(tp.position_at(101 * S), Some(0.2));
+    }
+
+    #[test]
+    fn stays_put_while_paused() {
+        let tp = Timepoint::paused(10 * S, 60 * S);
+        assert_eq!(tp.time_at(999 * S), 10 * S);
+    }
+
+    #[test]
+    fn stays_within_the_media() {
+        let tp = Timepoint {
+            time_us: 59 * S,
+            length_us: 60 * S,
+            rate: 1.0,
+            system_date_us: Some(0),
+        };
+        assert_eq!(tp.time_at(5 * S), 60 * S);
+        assert_eq!(tp.time_at(-5 * S), 54 * S);
+        let tp = Timepoint {
+            time_us: S,
+            length_us: 60 * S,
+            rate: 1.0,
+            system_date_us: Some(10 * S),
+        };
+        assert_eq!(tp.time_at(0), 0);
+    }
+
+    #[test]
+    fn has_no_position_without_a_length() {
+        let tp = Timepoint {
+            time_us: S,
+            length_us: 0,
+            rate: 1.0,
+            system_date_us: Some(0),
+        };
+        assert_eq!(tp.position_at(S), None);
+        assert_eq!(tp.time_at(5 * S), 6 * S);
+    }
+}

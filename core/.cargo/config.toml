@@ -1,0 +1,11 @@
+[env]
+# Where engine/fetch.py stages the pinned libvlc builds, one folder per platform.
+LIBVLC_DIR = { value = "../engine/dist", relative = true }
+
+# Test and example binaries load libvlc.dll at startup: run them with the
+# staged libvlc on PATH.
+[target.x86_64-pc-windows-msvc]
+runner = "../engine/with-libvlc.cmd"
+
+[target.x86_64-win7-windows-msvc]
+runner = "../engine/with-libvlc.cmd"

@@ -1,0 +1,25 @@
+# Prebuilt libvlc 4 pinned for this core. Nothing is built here.
+#
+# Every platform must ship the same public API: core/vlc-sys/include/vlc holds
+# the headers the bindings were generated from, and `fetch.py --check-headers`
+# fails when a staged build disagrees with them.
+
+[api]
+vlc_commit = "a446f1d5"
+abi = "12.0.0"  # LIBVLC_ABI_VERSION_{MAJOR,MINOR,MICRO} in libvlc_version.h
+
+[win64]
+# The .7z, not the .zip: only the .7z carries sdk/ (headers and libvlc.lib).
+file = "vlc-4.0.0-dev-win64-a446f1d5.7z"
+url = "https://artifacts.videolan.org/vlc/nightly-win64/20261203-0429/vlc-4.0.0-dev-win64-a446f1d5.7z"
+# VideoLAN keeps about six months of nightlies; this copy outlives them.
+mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/vlc-4.0.0-dev-win64-a446f1d5.7z"
+sha512 = "14e0d68874afb9925ec4782d58a7cc231acc37890874d254ad3ed385fd383612c2493b7de17636a88c747d64ff6dddf338a8f1cf8c5ad462686989597c8e2ae5"
+root = "vlc-4.0.0-dev"
+
+[android-arm64-v8a]
+# Staged from M2 on. Built 2026-12-02 by the libvlc-builds prototype pipeline;
+# its libvlc headers are byte-identical to the win64 pin above.
+file = "libvlc-android-arm64-v8a-static-cpp.tar.gz"
+mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/libvlc-android-arm64-v8a-static-cpp.tar.gz"
+sha512 = "260c2c5d6eea975b6353d3a09cf78ae1ffba05255536767d9b5f55d8f5c701817933740939a04ad1b148f9f8e4ca6fc22cda78616dd4ec8578b8c1ab25e35258"

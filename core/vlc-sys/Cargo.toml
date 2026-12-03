@@ -1,0 +1,19 @@
+[package]
+name = "vlc-sys"
+description = "Raw bindings to the pinned prebuilt libvlc 4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+links = "vlc"
+build = "build.rs"
+
+[features]
+# Regenerate src/bindings.rs from include/vlc with bindgen (needs libclang).
+regen = ["dep:bindgen"]
+
+[build-dependencies]
+bindgen = { version = "0.73.2", optional = true }
+
+[lints]
+workspace = true

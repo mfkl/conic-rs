@@ -1,0 +1,339 @@
+use crate::{
+    Command, EngineEvent, EngineState, MediaItem, StopReason, Timepoint, Track, TrackKind,
+};
+
+/// What shells ask the player for. Values are committed ones: a seek bar
+/// sends `SeekTo` when the drag ends, not while it moves.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Intent {
+    /// Replace the queue and play `items[start]`.
+    Open {
+        items: Vec<MediaItem>,
+        start: usize,
+    },
+    PlayPause,
+    SeekTo {
+        time_us: i64,
+    },
+    SeekBy {
+        delta_us: i64,
+    },
+    Next,
+    Previous,
+    SelectAudio {
+        id: String,
+    },
+    /// `None` turns subtitles off.
+    SelectSubtitle {
+        id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    Intent(Intent),
+    Engine(EngineEvent),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Nothing queued.
+    Idle,
+    Opening,
+    Playing,
+    Paused,
+    /// The last item of the queue played to its end.
+    Ended,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerError {
+    /// The current item could not be opened or stopped on an error.
+    Playback { title: String },
+}
+
+/// Everything presenters need to build a screen state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerModel {
+    pub queue: Vec<MediaItem>,
+    pub index: Option<usize>,
+    pub status: Status,
+    pub timepoint: Option<Timepoint>,
+    pub seekable: bool,
+    pub pausable: bool,
+    pub audio_tracks: Vec<Track>,
+    pub subtitle_tracks: Vec<Track>,
+    pub error: Option<PlayerError>,
+}
+
+impl PlayerModel {
+    fn new() -> Self {
+        PlayerModel {
+            queue: Vec::new(),
+            index: None,
+            status: Status::Idle,
+            timepoint: None,
+            seekable: false,
+            pausable: false,
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            error: None,
+        }
+    }
+
+    pub fn current(&self) -> Option<&MediaItem> {
+        self.index.and_then(|i| self.queue.get(i))
+    }
+
+    pub fn length_us(&self) -> Option<i64> {
+        self.timepoint.map(|t| t.length_us).filter(|&l| l > 0)
+    }
+
+    pub fn has_previous(&self) -> bool {
+        self.index.is_some_and(|i| i > 0)
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.index.is_some_and(|i| i + 1 < self.queue.len())
+    }
+}
+
+/// The queue and playback state machine. See the crate docs.
+pub struct Player {
+    model: PlayerModel,
+    generation: u64,
+    /// A seek asked for before the media could seek, applied once it can.
+    pending_seek_us: Option<i64>,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Player {
+    pub fn new() -> Self {
+        Player {
+            model: PlayerModel::new(),
+            generation: 0,
+            pending_seek_us: None,
+        }
+    }
+
+    pub fn model(&self) -> &PlayerModel {
+        &self.model
+    }
+
+    /// Apply one message at `now_us` (player clock) and return what the
+    /// engine must do.
+    pub fn update(&mut self, msg: Msg, now_us: i64) -> Vec<Command> {
+        match msg {
+            Msg::Intent(intent) => self.on_intent(intent, now_us),
+            Msg::Engine(event) => self.on_engine(event),
+        }
+    }
+
+    fn on_intent(&mut self, intent: Intent, now_us: i64) -> Vec<Command> {
+        match intent {
+            Intent::Open { items, start } => {
+                if items.is_empty() {
+                    return Vec::new();
+                }
+                let start = start.min(items.len() - 1);
+                self.model.queue = items;
+                self.load(start)
+            }
+            Intent::PlayPause => match self.model.status {
+                Status::Playing if self.model.pausable => vec![Command::Pause],
+                Status::Paused => vec![Command::Resume],
+                Status::Ended | Status::Error => match self.model.index {
+                    Some(i) => self.load(i),
+                    None => Vec::new(),
+                },
+                _ => Vec::new(),
+            },
+            Intent::SeekTo { time_us } => self.seek(time_us, now_us),
+            Intent::SeekBy { delta_us } => match self.model.timepoint {
+                Some(tp) => self.seek(tp.time_at(now_us) + delta_us, now_us),
+                None => Vec::new(),
+            },
+            Intent::Next => match self.model.index {
+                Some(i) if i + 1 < self.model.queue.len() => self.load(i + 1),
+                _ => Vec::new(),
+            },
+            Intent::Previous => match self.model.index {
+                Some(i) if i > 0 => self.load(i - 1),
+                _ => Vec::new(),
+            },
+            Intent::SelectAudio { id } => {
+                if self.model.audio_tracks.iter().any(|t| t.id == id) {
+                    vec![Command::SelectTrack {
+                        kind: TrackKind::Audio,
+                        id,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            Intent::SelectSubtitle { id: Some(id) } => {
+                if self.model.subtitle_tracks.iter().any(|t| t.id == id) {
+                    vec![Command::SelectTrack {
+                        kind: TrackKind::Subtitle,
+                        id,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            Intent::SelectSubtitle { id: None } => {
+                vec![Command::UnselectTracks {
+                    kind: TrackKind::Subtitle,
+                }]
+            }
+        }
+    }
+
+    fn on_engine(&mut self, event: EngineEvent) -> Vec<Command> {
+        let m = &mut self.model;
+        let active = matches!(m.status, Status::Opening | Status::Playing | Status::Paused);
+        match event {
+            EngineEvent::State(EngineState::Playing) if active => {
+                // A frozen timepoint restarts with libvlc's next time update.
+                m.status = Status::Playing;
+                return self.flush_pending_seek();
+            }
+            EngineEvent::State(EngineState::Paused) if active => m.status = Status::Paused,
+            EngineEvent::State(EngineState::Error) if active => self.fail(),
+            // Stops are handled from MediaStopping, which says why.
+            EngineEvent::State(_) => {}
+            EngineEvent::MediaStopping { generation, reason } => {
+                if generation.is_some_and(|g| g != self.generation) || !active {
+                    return Vec::new();
+                }
+                match reason {
+                    StopReason::EndOfStream => return self.advance(),
+                    StopReason::Error => self.fail(),
+                    StopReason::User => {}
+                }
+            }
+            EngineEvent::LengthChanged { length_us } if active => {
+                let tp = m.timepoint.get_or_insert(Timepoint::paused(0, 0));
+                tp.length_us = length_us.max(0);
+            }
+            EngineEvent::LengthChanged { .. } => {}
+            EngineEvent::Capabilities { seekable, pausable } => {
+                m.seekable = seekable;
+                m.pausable = pausable;
+                if matches!(m.status, Status::Playing | Status::Paused) {
+                    return self.flush_pending_seek();
+                }
+            }
+            EngineEvent::Time(tp) if active => m.timepoint = Some(tp),
+            EngineEvent::Time(_) => {}
+            EngineEvent::TimePaused { system_date_us } => {
+                if let Some(tp) = &mut m.timepoint {
+                    *tp = tp.frozen_at(system_date_us);
+                }
+            }
+            EngineEvent::SeekStarted(tp) if active => m.timepoint = Some(tp),
+            EngineEvent::SeekStarted(_) => {}
+            EngineEvent::TracksDirty if active => return vec![Command::RefreshTracks],
+            EngineEvent::TracksDirty => {}
+            EngineEvent::Tracks { audio, subtitle } if active => {
+                m.audio_tracks = audio;
+                m.subtitle_tracks = subtitle;
+            }
+            EngineEvent::Tracks { .. } => {}
+        }
+        Vec::new()
+    }
+
+    fn load(&mut self, index: usize) -> Vec<Command> {
+        self.generation += 1;
+        let item = self.model.queue[index].clone();
+        let m = &mut self.model;
+        m.index = Some(index);
+        m.status = Status::Opening;
+        m.timepoint = None;
+        m.seekable = false;
+        m.pausable = false;
+        m.audio_tracks.clear();
+        m.subtitle_tracks.clear();
+        m.error = None;
+        self.pending_seek_us = None;
+        vec![Command::Load {
+            item,
+            generation: self.generation,
+        }]
+    }
+
+    fn advance(&mut self) -> Vec<Command> {
+        match self.model.index {
+            Some(i) if i + 1 < self.model.queue.len() => self.load(i + 1),
+            _ => {
+                let m = &mut self.model;
+                m.status = Status::Ended;
+                if let Some(tp) = &mut m.timepoint {
+                    *tp = Timepoint::paused(tp.length_us.max(tp.time_us), tp.length_us);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn fail(&mut self) {
+        let m = &mut self.model;
+        m.status = Status::Error;
+        m.error = m.current().map(|item| PlayerError::Playback {
+            title: item.title.clone(),
+        });
+        if let Some(tp) = &mut m.timepoint {
+            tp.system_date_us = None;
+        }
+    }
+
+    fn seek(&mut self, time_us: i64, now_us: i64) -> Vec<Command> {
+        let m = &mut self.model;
+        let time_us = match m.length_us() {
+            Some(len) => time_us.clamp(0, len),
+            None => time_us.max(0),
+        };
+        match m.status {
+            Status::Opening => {
+                self.pending_seek_us = Some(time_us);
+                Vec::new()
+            }
+            Status::Playing | Status::Paused if m.seekable => {
+                // Move the bar now: libvlc's own seek point follows shortly.
+                let paused = m.status == Status::Paused;
+                let tp = m.timepoint.get_or_insert(Timepoint::paused(0, 0));
+                tp.time_us = time_us;
+                tp.system_date_us = (!paused).then_some(now_us);
+                vec![Command::SeekTo {
+                    time_us,
+                    fast: false,
+                }]
+            }
+            Status::Playing | Status::Paused => {
+                self.pending_seek_us = Some(time_us);
+                Vec::new()
+            }
+            Status::Idle | Status::Ended | Status::Error => Vec::new(),
+        }
+    }
+
+    fn flush_pending_seek(&mut self) -> Vec<Command> {
+        if !self.model.seekable {
+            return Vec::new();
+        }
+        match self.pending_seek_us.take() {
+            Some(time_us) => vec![Command::SeekTo {
+                time_us,
+                fast: false,
+            }],
+            None => Vec::new(),
+        }
+    }
+}

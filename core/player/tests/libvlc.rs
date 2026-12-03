@@ -1,0 +1,188 @@
+//! The player over the real libvlc, headless: dummy audio and video outputs.
+//! Clips are in tests/fixtures (see the README there).
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use player::runtime::{self, PlayerHandle};
+use player::vlc::{VlcClock, VlcEngine, VlcOptions};
+use player::{Intent, MediaItem, PlayerModel, Status};
+
+const S: i64 = 1_000_000;
+
+fn fixture(name: &str) -> MediaItem {
+    MediaItem::from_path(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name),
+    )
+}
+
+fn start() -> (PlayerHandle, Receiver<PlayerModel>) {
+    let (tx, rx) = mpsc::channel();
+    let options = VlcOptions {
+        args: vec!["--aout=adummy".into(), "--vout=vdummy".into()],
+        ..Default::default()
+    };
+    let handle = runtime::spawn(
+        move |sink| VlcEngine::new(sink, options),
+        VlcClock,
+        move |m: &PlayerModel| {
+            let _ = tx.send(m.clone());
+        },
+    )
+    .expect("libvlc starts");
+    (handle, rx)
+}
+
+fn wait_for(
+    rx: &Receiver<PlayerModel>,
+    timeout: Duration,
+    what: &str,
+    pred: impl Fn(&PlayerModel) -> bool,
+) -> PlayerModel {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(m) if pred(&m) => return m,
+            Ok(m) => last = Some(m),
+            Err(_) => panic!("timed out waiting until {what}; last model: {last:#?}"),
+        }
+    }
+}
+
+#[test]
+fn a_clip_plays_to_its_end() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("two_seconds.mkv")],
+        start: 0,
+    });
+
+    wait_for(&rx, Duration::from_secs(5), "it plays", |m| {
+        m.status == Status::Playing
+    });
+    let m = wait_for(&rx, Duration::from_secs(5), "time advances", |m| {
+        m.timepoint.is_some_and(|t| t.time_us > 0)
+    });
+    let length = m.length_us().expect("libvlc reports the length");
+    assert!(
+        (1_900_000..=2_100_000).contains(&length),
+        "length {length} us"
+    );
+
+    let ended = wait_for(&rx, Duration::from_secs(8), "it ends", |m| {
+        m.status == Status::Ended
+    });
+    assert_eq!(ended.error, None);
+}
+
+#[test]
+fn the_queue_advances_at_the_end_of_each_item() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("two_seconds.mkv"), fixture("two_seconds.mkv")],
+        start: 0,
+    });
+
+    wait_for(&rx, Duration::from_secs(8), "the second item plays", |m| {
+        m.index == Some(1) && m.status == Status::Playing
+    });
+    let ended = wait_for(&rx, Duration::from_secs(8), "the queue ends", |m| {
+        m.status == Status::Ended
+    });
+    assert_eq!(ended.index, Some(1));
+}
+
+#[test]
+fn a_seek_jumps_towards_the_end() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("tracks.mkv")],
+        start: 0,
+    });
+    wait_for(&rx, Duration::from_secs(5), "it plays and can seek", |m| {
+        m.status == Status::Playing && m.seekable
+    });
+
+    let sought = Instant::now();
+    player.send(Intent::SeekTo {
+        time_us: 3 * S + S / 2,
+    });
+    wait_for(&rx, Duration::from_secs(5), "it ends", |m| {
+        m.status == Status::Ended
+    });
+    // Playing the 4 s clip through from where it was would take over 3 s.
+    assert!(
+        sought.elapsed() < Duration::from_millis(2500),
+        "ended {:?} after the seek",
+        sought.elapsed()
+    );
+}
+
+#[test]
+fn tracks_are_listed_and_selected() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("tracks.mkv")],
+        start: 0,
+    });
+
+    let m = wait_for(
+        &rx,
+        Duration::from_secs(5),
+        "two audio tracks and a subtitle track are listed",
+        |m| m.audio_tracks.len() == 2 && m.subtitle_tracks.len() == 1,
+    );
+    let languages: Vec<_> = m
+        .audio_tracks
+        .iter()
+        .map(|t| t.language.as_deref())
+        .collect();
+    assert_eq!(languages, [Some("eng"), Some("fra")]);
+
+    let second = m.audio_tracks[1].id.clone();
+    player.send(Intent::SelectAudio { id: second.clone() });
+    wait_for(
+        &rx,
+        Duration::from_secs(5),
+        "the second audio track is selected",
+        |m| m.audio_tracks.iter().any(|t| t.id == second && t.selected),
+    );
+
+    let subtitle = m.subtitle_tracks[0].id.clone();
+    player.send(Intent::SelectSubtitle {
+        id: Some(subtitle.clone()),
+    });
+    wait_for(
+        &rx,
+        Duration::from_secs(5),
+        "the subtitle track is selected",
+        |m| {
+            m.subtitle_tracks
+                .iter()
+                .any(|t| t.id == subtitle && t.selected)
+        },
+    );
+    player.send(Intent::SelectSubtitle { id: None });
+    wait_for(&rx, Duration::from_secs(5), "subtitles are off", |m| {
+        !m.subtitle_tracks.is_empty() && m.subtitle_tracks.iter().all(|t| !t.selected)
+    });
+}
+
+#[test]
+fn a_missing_file_is_an_error() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("does-not-exist.mkv")],
+        start: 0,
+    });
+    let m = wait_for(&rx, Duration::from_secs(5), "it fails", |m| {
+        m.status == Status::Error
+    });
+    assert!(m.error.is_some());
+}
