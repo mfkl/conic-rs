@@ -561,25 +561,74 @@ fn a_load_waits_for_the_surface() {
         .is_empty()
     );
     assert_eq!(p.model().status, Status::Opening);
-    assert_eq!(surface(&mut p, true), vec![load(&all[1], 1)]);
+    assert_eq!(surface(&mut p, true), vec![load(&all[1], 2)]);
     // Only once.
     assert!(surface(&mut p, true).is_empty());
 }
 
 #[test]
-fn losing_the_surface_turns_video_off_and_back_on() {
+fn losing_the_surface_suspends_and_getting_it_back_resumes_there() {
     let mut p = playing(1, 0);
-    assert!(surface(&mut p, true).is_empty(), "video is already on");
-    assert_eq!(
-        surface(&mut p, false),
-        vec![Command::SetVideo { enabled: false }]
+    event(
+        &mut p,
+        EngineEvent::Time(Timepoint {
+            time_us: 5 * S,
+            length_us: 60 * S,
+            rate: 1.0,
+            system_date_us: Some(0),
+        }),
     );
+    assert!(
+        surface(&mut p, true).is_empty(),
+        "already attached: nothing to do"
+    );
+    let cmds = intent_at(&mut p, Intent::VideoSurface { attached: false }, 2 * S);
+    assert_eq!(cmds, vec![Command::Suspend]);
+    assert_eq!(p.model().status, Status::Paused);
+    assert_eq!(p.model().timepoint.unwrap().time_us, 7 * S);
     assert!(surface(&mut p, false).is_empty());
-    assert_eq!(p.model().status, Status::Playing, "audio goes on");
-    assert_eq!(
-        surface(&mut p, true),
-        vec![Command::SetVideo { enabled: true }]
+    // The released player's late events change nothing.
+    event(&mut p, EngineEvent::State(EngineState::Playing));
+    assert_eq!(p.model().status, Status::Paused);
+
+    let cmds = surface(&mut p, true);
+    assert!(
+        matches!(cmds.as_slice(), [Command::Load { generation: 2, .. }]),
+        "{cmds:?}"
     );
+    event(
+        &mut p,
+        EngineEvent::Capabilities {
+            seekable: true,
+            pausable: true,
+        },
+    );
+    let cmds = event(&mut p, EngineEvent::State(EngineState::Playing));
+    assert_eq!(
+        cmds,
+        vec![Command::SeekTo {
+            time_us: 7 * S,
+            fast: false
+        }]
+    );
+}
+
+#[test]
+fn a_paused_player_resumes_paused() {
+    let mut p = playing(1, 0);
+    intent(&mut p, Intent::PlayPause);
+    event(&mut p, EngineEvent::State(EngineState::Paused));
+    surface(&mut p, false);
+    surface(&mut p, true);
+    event(
+        &mut p,
+        EngineEvent::Capabilities {
+            seekable: true,
+            pausable: true,
+        },
+    );
+    let cmds = event(&mut p, EngineEvent::State(EngineState::Playing));
+    assert!(cmds.ends_with(&[Command::Pause]), "{cmds:?}");
 }
 
 #[test]

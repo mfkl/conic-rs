@@ -27,11 +27,9 @@ pub enum Command {
     /// Read the track lists and answer with [`EngineEvent::Tracks`] and
     /// [`EngineEvent::VideoSize`].
     RefreshTracks,
-    /// Stop or restart video output, keeping audio: the video surface went
-    /// away or came back (Android).
-    SetVideo {
-        enabled: bool,
-    },
+    /// Stop and let go of every video resource: the video surface went away
+    /// (Android). A later Load starts over.
+    Suspend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

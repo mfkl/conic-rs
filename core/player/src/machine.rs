@@ -28,9 +28,10 @@ pub enum Intent {
     SelectSubtitle {
         id: Option<String>,
     },
-    /// The shell's video surface appeared or went away (Android). Shells
-    /// that never send it (a desktop window lives as long as the player)
-    /// play without waiting for one.
+    /// The shell's video surface appeared or went away (Android). Losing it
+    /// suspends playback; getting it back resumes where it was. Shells that
+    /// never send it (a desktop window lives as long as the player) play
+    /// without waiting for one.
     VideoSurface {
         attached: bool,
     },
@@ -118,8 +119,16 @@ pub struct Player {
     surface: Option<bool>,
     /// A load held back until the video surface exists.
     load_waits_for_surface: bool,
-    /// Video output was turned off because the surface went away.
-    video_off: bool,
+    /// Where to resume once the surface is back.
+    resume: Option<Resume>,
+    /// Pause as soon as the resumed media plays.
+    pause_on_play: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Resume {
+    time_us: i64,
+    paused: bool,
 }
 
 impl Default for Player {
@@ -136,7 +145,8 @@ impl Player {
             pending_seek_us: None,
             surface: None,
             load_waits_for_surface: false,
-            video_off: false,
+            resume: None,
+            pause_on_play: false,
         }
     }
 
@@ -210,43 +220,69 @@ impl Player {
                     kind: TrackKind::Subtitle,
                 }]
             }
-            Intent::VideoSurface { attached } => self.video_surface(attached),
+            Intent::VideoSurface { attached } => self.video_surface(attached, now_us),
         }
     }
 
-    fn video_surface(&mut self, attached: bool) -> Vec<Command> {
+    fn video_surface(&mut self, attached: bool, now_us: i64) -> Vec<Command> {
         self.surface = Some(attached);
-        let active = matches!(
-            self.model.status,
-            Status::Opening | Status::Playing | Status::Paused
-        );
-        if attached && self.load_waits_for_surface {
+        if attached {
+            if !self.load_waits_for_surface {
+                return Vec::new();
+            }
             self.load_waits_for_surface = false;
-            let item = self.model.current().cloned();
-            return item
-                .map(|item| {
-                    vec![Command::Load {
-                        item,
-                        generation: self.generation,
-                    }]
-                })
-                .unwrap_or_default();
+            let Some(item) = self.model.current().cloned() else {
+                return Vec::new();
+            };
+            if let Some(resume) = self.resume.take() {
+                self.pending_seek_us = (resume.time_us > 0).then_some(resume.time_us);
+                self.pause_on_play = resume.paused;
+            }
+            self.generation += 1;
+            self.model.status = Status::Opening;
+            return vec![Command::Load {
+                item,
+                generation: self.generation,
+            }];
         }
-        if !active || self.load_waits_for_surface || attached != self.video_off {
+        let m = &mut self.model;
+        let active = matches!(m.status, Status::Opening | Status::Playing | Status::Paused);
+        if !active || self.load_waits_for_surface {
             return Vec::new();
         }
-        self.video_off = !attached;
-        vec![Command::SetVideo { enabled: attached }]
+        let time_us = match (m.status, self.pending_seek_us) {
+            (Status::Opening, Some(seek)) => seek,
+            _ => m.timepoint.map(|t| t.time_at(now_us)).unwrap_or(0),
+        };
+        self.resume = Some(Resume {
+            time_us,
+            paused: m.status == Status::Paused,
+        });
+        self.load_waits_for_surface = true;
+        self.pause_on_play = false;
+        m.status = Status::Paused;
+        if let Some(tp) = &mut m.timepoint {
+            *tp = Timepoint::paused(time_us, tp.length_us);
+        }
+        vec![Command::Suspend]
     }
 
     fn on_engine(&mut self, event: EngineEvent) -> Vec<Command> {
+        if self.load_waits_for_surface {
+            // Suspended: whatever the released player still reports is stale.
+            return Vec::new();
+        }
         let m = &mut self.model;
         let active = matches!(m.status, Status::Opening | Status::Playing | Status::Paused);
         match event {
             EngineEvent::State(EngineState::Playing) if active => {
                 // A frozen timepoint restarts with libvlc's next time update.
                 m.status = Status::Playing;
-                return self.flush_pending_seek();
+                let mut commands = self.flush_pending_seek();
+                if std::mem::take(&mut self.pause_on_play) {
+                    commands.push(Command::Pause);
+                }
+                return commands;
             }
             EngineEvent::State(EngineState::Paused) if active => m.status = Status::Paused,
             EngineEvent::State(EngineState::Error) if active => self.fail(),
@@ -310,7 +346,8 @@ impl Player {
         m.video_size = None;
         m.error = None;
         self.pending_seek_us = None;
-        self.video_off = false;
+        self.resume = None;
+        self.pause_on_play = false;
         if self.surface == Some(false) {
             self.load_waits_for_surface = true;
             return Vec::new();

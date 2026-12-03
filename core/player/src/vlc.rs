@@ -9,12 +9,15 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 #[cfg(target_os = "android")]
 use std::sync::Arc;
+
+#[cfg(target_os = "android")]
+use crate::android::AndroidSurface;
 use std::sync::Mutex;
 
 use vlc_sys as sys;
 
 #[cfg(target_os = "android")]
-use crate::android::{self, AndroidSurface};
+use crate::android;
 use crate::runtime::EventSink;
 use crate::{
     Clock, Command, Engine, EngineError, EngineEvent, EngineState, StopReason, Timepoint, Track,
@@ -97,13 +100,9 @@ pub struct VlcEngine {
     /// cannot be reused while libvlc may still report about them.
     medias: VecDeque<*mut sys::libvlc_media_t>,
     shared: Box<Shared>,
-    /// False while the video surface is away: video tracks stay unselected.
-    video_enabled: bool,
-    /// The video tracks selected when video was turned off.
-    saved_video: Option<CString>,
-    /// Kept alive as long as the player renders to it.
-    #[cfg(target_os = "android")]
-    _surface: Option<Arc<AndroidSurface>>,
+    /// Where video goes; kept to set up a new player after Suspend (and, on
+    /// Android, to keep the surface alive as long as a player renders to it).
+    video: VideoOutput,
 }
 
 impl VlcEngine {
@@ -144,61 +143,48 @@ impl VlcEngine {
         shared.watch_cbs.on_paused = Some(on_time_paused);
         shared.watch_cbs.on_seek = Some(on_seek);
 
-        let opaque = &*shared as *const Shared as *mut c_void;
-        // SAFETY: instance is valid; the callbacks struct and opaque live in
-        // `shared`, which outlives the player (see Drop).
-        let player = unsafe { sys::libvlc_media_player_new(instance, &shared.player_cbs, opaque) };
-        if player.is_null() {
-            // SAFETY: instance is valid and released once.
-            unsafe { sys::libvlc_release(instance) };
-            return Err(EngineError("libvlc_media_player_new failed".into()));
-        }
-
-        // SAFETY: player is valid; watch_cbs lives as long as `shared`.
-        let watching = unsafe {
-            sys::libvlc_media_player_watch_time(
-                player,
-                TIME_UPDATE_PERIOD_US,
-                &shared.watch_cbs,
-                opaque,
-            )
-        };
-        if watching != 0 {
-            // SAFETY: both are valid and released once; nothing watches yet.
-            unsafe {
-                sys::libvlc_media_player_release(player);
-                sys::libvlc_release(instance);
+        // SAFETY: instance is valid; `shared` outlives the player (see Drop).
+        let player = match unsafe { create_player(instance, &shared, &options.video) } {
+            Ok(player) => player,
+            Err(e) => {
+                // SAFETY: instance is valid and released once.
+                unsafe { sys::libvlc_release(instance) };
+                return Err(e);
             }
-            return Err(EngineError("libvlc_media_player_watch_time failed".into()));
-        }
-
-        match &options.video {
-            VideoOutput::Own => {}
-            // SAFETY: player is valid; the shell keeps the window alive.
-            VideoOutput::Hwnd(hwnd) => unsafe {
-                sys::libvlc_media_player_set_hwnd(player, *hwnd as *mut c_void)
-            },
-            // SAFETY: player is valid; the engine keeps the surface until
-            // after the player is released.
-            #[cfg(target_os = "android")]
-            VideoOutput::Android(surface) => unsafe { android::set_output(player, surface) },
-        }
+        };
         Ok(VlcEngine {
             instance,
             player,
             medias: VecDeque::new(),
             shared,
-            video_enabled: true,
-            saved_video: None,
-            #[cfg(target_os = "android")]
-            _surface: match options.video {
-                VideoOutput::Android(surface) => Some(surface),
-                _ => None,
-            },
+            video: options.video,
         })
     }
 
+    /// Release the media player, which closes its video output and lets go
+    /// of the window, and set up a fresh one. libvlc 4 keeps a video output
+    /// across track changes, so this is how a lost Android surface is freed.
+    fn suspend(&mut self) {
+        // SAFETY: the player is valid and released once; no callback runs
+        // after release returns. The instance and `shared` outlive the new one.
+        unsafe {
+            sys::libvlc_media_player_unwatch_time(self.player);
+            sys::libvlc_media_player_release(self.player);
+            match create_player(self.instance, &self.shared, &self.video) {
+                Ok(player) => self.player = player,
+                Err(e) => panic!("cannot set up a new libvlc player after suspend: {e}"),
+            }
+        }
+    }
+
     fn load(&mut self, item: &crate::MediaItem, generation: u64) {
+        // An Android window takes one producer at a time, and libvlc 4 does
+        // not let go of the previous media's video output before the next
+        // one opens: start each media on a fresh player.
+        #[cfg(target_os = "android")]
+        if matches!(self.video, VideoOutput::Android(_)) && !self.medias.is_empty() {
+            self.suspend();
+        }
         let fail = |shared: &Shared| {
             shared.sink.send(EngineEvent::MediaStopping {
                 generation: Some(generation),
@@ -250,10 +236,9 @@ impl VlcEngine {
         }
     }
 
-    /// The selected video track's display size, and the ids of the selected
-    /// video tracks (comma-separated, as select_tracks_by_ids takes them).
-    fn video(&self) -> (Option<VideoSize>, Option<CString>) {
-        let (mut size, mut ids) = (None, Vec::new());
+    /// The selected video track's display size, if any.
+    fn video_size(&self) -> Option<VideoSize> {
+        let mut size = None;
         // SAFETY: as in tracks(); `u.video` is the member for video tracks.
         unsafe {
             let list = sys::libvlc_media_player_get_tracklist(
@@ -262,14 +247,10 @@ impl VlcEngine {
                 true,
             );
             if list.is_null() {
-                return (None, None);
+                return None;
             }
             for i in 0..sys::libvlc_media_tracklist_count(list) {
-                let t = &*sys::libvlc_media_tracklist_at(list, i);
-                if let Some(id) = opt_string(t.psz_id) {
-                    ids.push(id);
-                }
-                let v = t.u.video;
+                let v = (*sys::libvlc_media_tracklist_at(list, i)).u.video;
                 if size.is_none() && !v.is_null() && (*v).i_width > 0 && (*v).i_height > 0 {
                     let v = &*v;
                     let (num, den) = match (v.i_sar_num, v.i_sar_den) {
@@ -284,38 +265,7 @@ impl VlcEngine {
             }
             sys::libvlc_media_tracklist_delete(list);
         }
-        let ids = (!ids.is_empty())
-            .then(|| CString::new(ids.join(",")).ok())
-            .flatten();
-        (size, ids)
-    }
-
-    fn set_video(&mut self, enabled: bool) {
-        self.video_enabled = enabled;
-        if enabled {
-            if let Some(ids) = self.saved_video.take() {
-                // SAFETY: player is valid; ids is a valid C string.
-                unsafe {
-                    sys::libvlc_media_player_select_tracks_by_ids(
-                        self.player,
-                        sys::libvlc_track_type_t::libvlc_track_video,
-                        ids.as_ptr(),
-                    )
-                };
-            }
-        } else {
-            let (_, ids) = self.video();
-            if ids.is_some() {
-                self.saved_video = ids;
-            }
-            // SAFETY: player is valid.
-            unsafe {
-                sys::libvlc_media_player_unselect_track_type(
-                    self.player,
-                    sys::libvlc_track_type_t::libvlc_track_video,
-                )
-            };
-        }
+        size
     }
 
     fn tracks(&self, kind: TrackKind) -> Vec<Track> {
@@ -374,17 +324,13 @@ impl Engine for VlcEngine {
             Command::RefreshTracks => {
                 let audio = self.tracks(TrackKind::Audio);
                 let subtitle = self.tracks(TrackKind::Subtitle);
-                let (size, ids) = self.video();
-                if !self.video_enabled && ids.is_some() {
-                    // Video started while the surface was away: hold it back.
-                    self.set_video(false);
-                }
+                let size = self.video_size();
                 self.shared
                     .sink
                     .send(EngineEvent::Tracks { audio, subtitle });
                 self.shared.sink.send(EngineEvent::VideoSize(size));
             }
-            Command::SetVideo { enabled } => self.set_video(enabled),
+            Command::Suspend => self.suspend(),
         }
     }
 }
@@ -402,6 +348,49 @@ impl Drop for VlcEngine {
             sys::libvlc_release(self.instance);
         }
     }
+}
+
+/// A media player with our callbacks, time watching and video output.
+///
+/// # Safety
+/// `instance` is valid; `shared` outlives the returned player.
+unsafe fn create_player(
+    instance: *mut sys::libvlc_instance_t,
+    shared: &Shared,
+    video: &VideoOutput,
+) -> Result<*mut sys::libvlc_media_player_t, EngineError> {
+    let opaque = shared as *const Shared as *mut c_void;
+    // SAFETY: per the contract above; the callbacks live in `shared`.
+    let player = unsafe { sys::libvlc_media_player_new(instance, &shared.player_cbs, opaque) };
+    if player.is_null() {
+        return Err(EngineError("libvlc_media_player_new failed".into()));
+    }
+    // SAFETY: player is valid; watch_cbs lives as long as `shared`.
+    let watching = unsafe {
+        sys::libvlc_media_player_watch_time(
+            player,
+            TIME_UPDATE_PERIOD_US,
+            &shared.watch_cbs,
+            opaque,
+        )
+    };
+    if watching != 0 {
+        // SAFETY: valid and released once; nothing watches yet.
+        unsafe { sys::libvlc_media_player_release(player) };
+        return Err(EngineError("libvlc_media_player_watch_time failed".into()));
+    }
+    match video {
+        VideoOutput::Own => {}
+        // SAFETY: player is valid; the shell keeps the window alive.
+        VideoOutput::Hwnd(hwnd) => unsafe {
+            sys::libvlc_media_player_set_hwnd(player, *hwnd as *mut c_void)
+        },
+        // SAFETY: player is valid; the engine keeps the surface (in its
+        // VideoOutput) until after the player is released.
+        #[cfg(target_os = "android")]
+        VideoOutput::Android(surface) => unsafe { android::set_output(player, surface) },
+    }
+    Ok(player)
 }
 
 fn track_type(kind: TrackKind) -> sys::libvlc_track_type_t {
