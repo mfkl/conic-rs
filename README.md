@@ -35,21 +35,19 @@ Roadmap:
 
 ## Shared code
 
-These are lines of code, not counting blank lines, comments, tests or the
+How much of each app's code is shared core, for the playback screen. These
+are lines of code, not counting blank lines, comments, tests or the
 generated libvlc bindings.
 
-| Part | Lines |
-| --- | --- |
-| Core: player | ~1,250 |
-| Core: presenters | ~440 |
-| Core: bindings layer (`ffi`) | ~360 |
-| Android shell (Kotlin) | ~270 |
-| Windows shell (Rust) | ~1,700 |
+| App | Shared | Unique to the platform | Shared lines | Unique lines |
+| --- | --- | --- | --- | --- |
+| Android | **78%** | 22% | 1,690: player and presenters, bindings layer | 470: Compose shell (265), surface handling in the core (205) |
+| Windows | **48%** | 52% | 1,570: player and presenters, desktop rules | 1,710: Win32 shell |
 
-For the playback screen, about **90%** of the Android app's code is shared,
-and about **50%** of the Windows app's. The Windows share is lower because
-its control bar is drawn by hand with raw Win32. The core also carries about
-1,200 lines of tests that cover every platform at once.
+All platforms share 1,410 lines: the player and the common presenters. The
+Windows share is lower because its control bar is drawn by hand with raw
+Win32, where Compose gets one for free. The core's 1,200 lines of tests
+cover every platform at once.
 
 ## How it works
 
