@@ -8,7 +8,7 @@
 pub mod format;
 pub mod player;
 
-pub mod desktop {}
+pub mod desktop;
 pub mod mobile {}
 
 pub use player::{

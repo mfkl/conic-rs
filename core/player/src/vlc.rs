@@ -382,8 +382,11 @@ unsafe fn create_player(
     match video {
         VideoOutput::Own => {}
         // SAFETY: player is valid; the shell keeps the window alive.
+        // The shell handles mouse and keys over the video, not libvlc.
         VideoOutput::Hwnd(hwnd) => unsafe {
-            sys::libvlc_media_player_set_hwnd(player, *hwnd as *mut c_void)
+            sys::libvlc_media_player_set_hwnd(player, *hwnd as *mut c_void);
+            sys::libvlc_video_set_mouse_input(player, 0);
+            sys::libvlc_video_set_key_input(player, 0);
         },
         // SAFETY: player is valid; the engine keeps the surface (in its
         // VideoOutput) until after the player is released.
