@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{MediaItem, Timepoint, Track, TrackKind};
+use crate::{MediaItem, Timepoint, Track, TrackKind, VideoSize};
 
 /// What the player asks the engine to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,8 +24,14 @@ pub enum Command {
     UnselectTracks {
         kind: TrackKind,
     },
-    /// Read the track lists and answer with [`EngineEvent::Tracks`].
+    /// Read the track lists and answer with [`EngineEvent::Tracks`] and
+    /// [`EngineEvent::VideoSize`].
     RefreshTracks,
+    /// Stop or restart video output, keeping audio: the video surface went
+    /// away or came back (Android).
+    SetVideo {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +82,8 @@ pub enum EngineEvent {
         audio: Vec<Track>,
         subtitle: Vec<Track>,
     },
+    /// The selected video track's display size, if any.
+    VideoSize(Option<VideoSize>),
 }
 
 /// Runs [`Command`]s. Events go back through the sink it was created with.

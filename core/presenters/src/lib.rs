@@ -13,5 +13,5 @@ pub mod mobile {}
 
 pub use player::{
     PlayPause, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
-    present,
+    VideoRect, fit_video, present,
 };

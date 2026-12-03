@@ -2,7 +2,7 @@
 
 use player::{
     Command, EngineEvent, EngineState, Intent, MediaItem, Msg, Player, PlayerError, Status,
-    StopReason, Timepoint, Track, TrackKind,
+    StopReason, Timepoint, Track, TrackKind, VideoSize,
 };
 
 const S: i64 = 1_000_000;
@@ -525,4 +525,95 @@ mod timepoint {
         assert_eq!(tp.position_at(S), None);
         assert_eq!(tp.time_at(5 * S), 6 * S);
     }
+}
+
+fn surface(p: &mut Player, attached: bool) -> Vec<Command> {
+    intent(p, Intent::VideoSurface { attached })
+}
+
+#[test]
+fn without_surface_reports_playback_starts_at_once() {
+    let mut p = Player::new();
+    let all = items(1);
+    let cmds = intent(
+        &mut p,
+        Intent::Open {
+            items: all.clone(),
+            start: 0,
+        },
+    );
+    assert_eq!(cmds, vec![load(&all[0], 1)]);
+}
+
+#[test]
+fn a_load_waits_for_the_surface() {
+    let mut p = Player::new();
+    assert!(surface(&mut p, false).is_empty());
+    let all = items(2);
+    assert!(
+        intent(
+            &mut p,
+            Intent::Open {
+                items: all.clone(),
+                start: 1
+            }
+        )
+        .is_empty()
+    );
+    assert_eq!(p.model().status, Status::Opening);
+    assert_eq!(surface(&mut p, true), vec![load(&all[1], 1)]);
+    // Only once.
+    assert!(surface(&mut p, true).is_empty());
+}
+
+#[test]
+fn losing_the_surface_turns_video_off_and_back_on() {
+    let mut p = playing(1, 0);
+    assert!(surface(&mut p, true).is_empty(), "video is already on");
+    assert_eq!(
+        surface(&mut p, false),
+        vec![Command::SetVideo { enabled: false }]
+    );
+    assert!(surface(&mut p, false).is_empty());
+    assert_eq!(p.model().status, Status::Playing, "audio goes on");
+    assert_eq!(
+        surface(&mut p, true),
+        vec![Command::SetVideo { enabled: true }]
+    );
+}
+
+#[test]
+fn surface_changes_while_idle_or_ended_send_nothing() {
+    let mut p = Player::new();
+    assert!(surface(&mut p, false).is_empty());
+    assert!(surface(&mut p, true).is_empty());
+    let mut p = playing(1, 0);
+    event(&mut p, eos(1));
+    assert_eq!(p.model().status, Status::Ended);
+    assert!(surface(&mut p, false).is_empty());
+}
+
+#[test]
+fn the_next_item_without_a_surface_waits_for_it() {
+    let mut p = playing(2, 0);
+    surface(&mut p, false);
+    assert!(event(&mut p, eos(1)).is_empty());
+    let cmds = surface(&mut p, true);
+    assert!(
+        matches!(cmds.as_slice(), [Command::Load { generation: 2, .. }]),
+        "{cmds:?}"
+    );
+}
+
+#[test]
+fn the_video_size_follows_the_engine_and_clears_on_load() {
+    let mut p = playing(2, 0);
+    let size = VideoSize {
+        width: 1280,
+        height: 720,
+    };
+    event(&mut p, EngineEvent::VideoSize(Some(size)));
+    assert_eq!(p.model().video_size, Some(size));
+    intent(&mut p, Intent::Next);
+    assert_eq!(p.model().video_size, None);
 }

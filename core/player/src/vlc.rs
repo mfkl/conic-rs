@@ -7,27 +7,45 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
+#[cfg(target_os = "android")]
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use vlc_sys as sys;
 
+#[cfg(target_os = "android")]
+use crate::android::{self, AndroidSurface};
 use crate::runtime::EventSink;
 use crate::{
     Clock, Command, Engine, EngineError, EngineEvent, EngineState, StopReason, Timepoint, Track,
-    TrackKind,
+    TrackKind, VideoSize,
 };
 
 /// How often libvlc reports the time at most. Shells animate in between.
 const TIME_UPDATE_PERIOD_US: i64 = 250_000;
 
 /// Where video goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Default)]
 pub enum VideoOutput {
     /// libvlc opens a window of its own (or none, with a dummy vout).
     #[default]
     Own,
     /// Render into this Win32 window (an `HWND`).
     Hwnd(isize),
+    /// Render into whatever `ANativeWindow` the shell attached.
+    #[cfg(target_os = "android")]
+    Android(Arc<AndroidSurface>),
+}
+
+impl std::fmt::Debug for VideoOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VideoOutput::Own => f.write_str("Own"),
+            VideoOutput::Hwnd(h) => write!(f, "Hwnd({h:#x})"),
+            #[cfg(target_os = "android")]
+            VideoOutput::Android(_) => f.write_str("Android"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +97,13 @@ pub struct VlcEngine {
     /// cannot be reused while libvlc may still report about them.
     medias: VecDeque<*mut sys::libvlc_media_t>,
     shared: Box<Shared>,
+    /// False while the video surface is away: video tracks stay unselected.
+    video_enabled: bool,
+    /// The video tracks selected when video was turned off.
+    saved_video: Option<CString>,
+    /// Kept alive as long as the player renders to it.
+    #[cfg(target_os = "android")]
+    _surface: Option<Arc<AndroidSurface>>,
 }
 
 impl VlcEngine {
@@ -147,15 +172,29 @@ impl VlcEngine {
             return Err(EngineError("libvlc_media_player_watch_time failed".into()));
         }
 
-        if let VideoOutput::Hwnd(hwnd) = options.video {
+        match &options.video {
+            VideoOutput::Own => {}
             // SAFETY: player is valid; the shell keeps the window alive.
-            unsafe { sys::libvlc_media_player_set_hwnd(player, hwnd as *mut c_void) };
+            VideoOutput::Hwnd(hwnd) => unsafe {
+                sys::libvlc_media_player_set_hwnd(player, *hwnd as *mut c_void)
+            },
+            // SAFETY: player is valid; the engine keeps the surface until
+            // after the player is released.
+            #[cfg(target_os = "android")]
+            VideoOutput::Android(surface) => unsafe { android::set_output(player, surface) },
         }
         Ok(VlcEngine {
             instance,
             player,
             medias: VecDeque::new(),
             shared,
+            video_enabled: true,
+            saved_video: None,
+            #[cfg(target_os = "android")]
+            _surface: match options.video {
+                VideoOutput::Android(surface) => Some(surface),
+                _ => None,
+            },
         })
     }
 
@@ -166,11 +205,22 @@ impl VlcEngine {
                 reason: StopReason::Error,
             });
         };
-        let Some(path) = item.path.to_str().and_then(|p| CString::new(p).ok()) else {
-            return fail(&self.shared);
+        let media = match &item.mrl {
+            Some(mrl) => {
+                let Ok(mrl) = CString::new(mrl.as_str()) else {
+                    return fail(&self.shared);
+                };
+                // SAFETY: mrl is a valid C string.
+                unsafe { sys::libvlc_media_new_location(mrl.as_ptr()) }
+            }
+            None => {
+                let Some(path) = item.path.to_str().and_then(|p| CString::new(p).ok()) else {
+                    return fail(&self.shared);
+                };
+                // SAFETY: path is a valid UTF-8 C string, as libvlc expects on every OS.
+                unsafe { sys::libvlc_media_new_path(path.as_ptr()) }
+            }
         };
-        // SAFETY: path is a valid UTF-8 C string, as libvlc expects on every OS.
-        let media = unsafe { sys::libvlc_media_new_path(path.as_ptr()) };
         if media.is_null() {
             return fail(&self.shared);
         }
@@ -197,6 +247,74 @@ impl VlcEngine {
             if sys::libvlc_media_player_play(self.player) != 0 {
                 fail(&self.shared);
             }
+        }
+    }
+
+    /// The selected video track's display size, and the ids of the selected
+    /// video tracks (comma-separated, as select_tracks_by_ids takes them).
+    fn video(&self) -> (Option<VideoSize>, Option<CString>) {
+        let (mut size, mut ids) = (None, Vec::new());
+        // SAFETY: as in tracks(); `u.video` is the member for video tracks.
+        unsafe {
+            let list = sys::libvlc_media_player_get_tracklist(
+                self.player,
+                sys::libvlc_track_type_t::libvlc_track_video,
+                true,
+            );
+            if list.is_null() {
+                return (None, None);
+            }
+            for i in 0..sys::libvlc_media_tracklist_count(list) {
+                let t = &*sys::libvlc_media_tracklist_at(list, i);
+                if let Some(id) = opt_string(t.psz_id) {
+                    ids.push(id);
+                }
+                let v = t.u.video;
+                if size.is_none() && !v.is_null() && (*v).i_width > 0 && (*v).i_height > 0 {
+                    let v = &*v;
+                    let (num, den) = match (v.i_sar_num, v.i_sar_den) {
+                        (n, d) if n > 0 && d > 0 => (n as u64, d as u64),
+                        _ => (1, 1),
+                    };
+                    size = Some(VideoSize {
+                        width: ((v.i_width as u64 * num / den) as u32).max(1),
+                        height: v.i_height,
+                    });
+                }
+            }
+            sys::libvlc_media_tracklist_delete(list);
+        }
+        let ids = (!ids.is_empty())
+            .then(|| CString::new(ids.join(",")).ok())
+            .flatten();
+        (size, ids)
+    }
+
+    fn set_video(&mut self, enabled: bool) {
+        self.video_enabled = enabled;
+        if enabled {
+            if let Some(ids) = self.saved_video.take() {
+                // SAFETY: player is valid; ids is a valid C string.
+                unsafe {
+                    sys::libvlc_media_player_select_tracks_by_ids(
+                        self.player,
+                        sys::libvlc_track_type_t::libvlc_track_video,
+                        ids.as_ptr(),
+                    )
+                };
+            }
+        } else {
+            let (_, ids) = self.video();
+            if ids.is_some() {
+                self.saved_video = ids;
+            }
+            // SAFETY: player is valid.
+            unsafe {
+                sys::libvlc_media_player_unselect_track_type(
+                    self.player,
+                    sys::libvlc_track_type_t::libvlc_track_video,
+                )
+            };
         }
     }
 
@@ -256,10 +374,17 @@ impl Engine for VlcEngine {
             Command::RefreshTracks => {
                 let audio = self.tracks(TrackKind::Audio);
                 let subtitle = self.tracks(TrackKind::Subtitle);
+                let (size, ids) = self.video();
+                if !self.video_enabled && ids.is_some() {
+                    // Video started while the surface was away: hold it back.
+                    self.set_video(false);
+                }
                 self.shared
                     .sink
                     .send(EngineEvent::Tracks { audio, subtitle });
+                self.shared.sink.send(EngineEvent::VideoSize(size));
             }
+            Command::SetVideo { enabled } => self.set_video(enabled),
         }
     }
 }

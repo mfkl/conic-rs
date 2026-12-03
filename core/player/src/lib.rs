@@ -9,6 +9,8 @@
 //! through a single channel, commands go to the engine, and each change of the
 //! model is published to a callback. [`vlc::VlcEngine`] is the libvlc engine.
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod clock;
 mod engine;
 mod machine;
@@ -23,4 +25,4 @@ pub use engine::{Command, Engine, EngineError, EngineEvent, EngineState, StopRea
 pub use machine::{Intent, Msg, Player, PlayerError, PlayerModel, Status};
 pub use media::MediaItem;
 pub use timepoint::Timepoint;
-pub use track::{Track, TrackKind};
+pub use track::{Track, TrackKind, VideoSize};

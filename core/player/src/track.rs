@@ -17,3 +17,11 @@ pub struct Track {
     pub description: Option<String>,
     pub selected: bool,
 }
+
+/// The size a video shows at, in square pixels (its sample aspect ratio
+/// applied), before any rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoSize {
+    pub width: u32,
+    pub height: u32,
+}

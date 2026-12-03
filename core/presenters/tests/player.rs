@@ -262,3 +262,50 @@ fn the_presenter_publishes_screen_states() {
         assert_ne!(pair[0], pair[1], "identical states are not published twice");
     }
 }
+
+mod fit {
+    use player::VideoSize;
+    use presenters::{VideoRect, fit_video};
+
+    fn size(width: u32, height: u32) -> Option<VideoSize> {
+        Some(VideoSize { width, height })
+    }
+
+    #[test]
+    fn a_wide_video_in_a_tall_area_fills_the_width_centered() {
+        assert_eq!(
+            fit_video(size(640, 360), 1080, 2000),
+            VideoRect {
+                x: 0,
+                y: 696,
+                width: 1080,
+                height: 607
+            }
+        );
+    }
+
+    #[test]
+    fn a_tall_video_in_a_wide_area_fills_the_height_centered() {
+        assert_eq!(
+            fit_video(size(1080, 1920), 1920, 1080),
+            VideoRect {
+                x: 656,
+                y: 0,
+                width: 607,
+                height: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_size_takes_the_whole_area() {
+        let whole = VideoRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(fit_video(None, 800, 600), whole);
+        assert_eq!(fit_video(size(0, 0), 800, 600), whole);
+    }
+}

@@ -1,5 +1,6 @@
 use crate::{
     Command, EngineEvent, EngineState, MediaItem, StopReason, Timepoint, Track, TrackKind,
+    VideoSize,
 };
 
 /// What shells ask the player for. Values are committed ones: a seek bar
@@ -26,6 +27,12 @@ pub enum Intent {
     /// `None` turns subtitles off.
     SelectSubtitle {
         id: Option<String>,
+    },
+    /// The shell's video surface appeared or went away (Android). Shells
+    /// that never send it (a desktop window lives as long as the player)
+    /// play without waiting for one.
+    VideoSurface {
+        attached: bool,
     },
 }
 
@@ -64,6 +71,7 @@ pub struct PlayerModel {
     pub pausable: bool,
     pub audio_tracks: Vec<Track>,
     pub subtitle_tracks: Vec<Track>,
+    pub video_size: Option<VideoSize>,
     pub error: Option<PlayerError>,
 }
 
@@ -78,6 +86,7 @@ impl PlayerModel {
             pausable: false,
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
+            video_size: None,
             error: None,
         }
     }
@@ -105,6 +114,12 @@ pub struct Player {
     generation: u64,
     /// A seek asked for before the media could seek, applied once it can.
     pending_seek_us: Option<i64>,
+    /// `None` until the shell reports a video surface, then whether it has one.
+    surface: Option<bool>,
+    /// A load held back until the video surface exists.
+    load_waits_for_surface: bool,
+    /// Video output was turned off because the surface went away.
+    video_off: bool,
 }
 
 impl Default for Player {
@@ -119,6 +134,9 @@ impl Player {
             model: PlayerModel::new(),
             generation: 0,
             pending_seek_us: None,
+            surface: None,
+            load_waits_for_surface: false,
+            video_off: false,
         }
     }
 
@@ -192,7 +210,33 @@ impl Player {
                     kind: TrackKind::Subtitle,
                 }]
             }
+            Intent::VideoSurface { attached } => self.video_surface(attached),
         }
+    }
+
+    fn video_surface(&mut self, attached: bool) -> Vec<Command> {
+        self.surface = Some(attached);
+        let active = matches!(
+            self.model.status,
+            Status::Opening | Status::Playing | Status::Paused
+        );
+        if attached && self.load_waits_for_surface {
+            self.load_waits_for_surface = false;
+            let item = self.model.current().cloned();
+            return item
+                .map(|item| {
+                    vec![Command::Load {
+                        item,
+                        generation: self.generation,
+                    }]
+                })
+                .unwrap_or_default();
+        }
+        if !active || self.load_waits_for_surface || attached != self.video_off {
+            return Vec::new();
+        }
+        self.video_off = !attached;
+        vec![Command::SetVideo { enabled: attached }]
     }
 
     fn on_engine(&mut self, event: EngineEvent) -> Vec<Command> {
@@ -246,6 +290,8 @@ impl Player {
                 m.subtitle_tracks = subtitle;
             }
             EngineEvent::Tracks { .. } => {}
+            EngineEvent::VideoSize(size) if active => m.video_size = size,
+            EngineEvent::VideoSize(_) => {}
         }
         Vec::new()
     }
@@ -261,8 +307,15 @@ impl Player {
         m.pausable = false;
         m.audio_tracks.clear();
         m.subtitle_tracks.clear();
+        m.video_size = None;
         m.error = None;
         self.pending_seek_us = None;
+        self.video_off = false;
+        if self.surface == Some(false) {
+            self.load_waits_for_surface = true;
+            return Vec::new();
+        }
+        self.load_waits_for_surface = false;
         vec![Command::Load {
             item,
             generation: self.generation,

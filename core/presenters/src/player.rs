@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use player::runtime::{self, EventSink, PlayerHandle};
 use player::{
     Clock, Engine, EngineError, Intent, MediaItem, PlayerError, PlayerModel, Status, Timepoint,
-    Track,
+    Track, VideoSize,
 };
 
 use crate::format;
@@ -25,7 +25,47 @@ pub struct PlayerScreenState {
     pub audio_tracks: Vec<TrackOption>,
     /// Starts with an "Off" option when there are subtitles.
     pub subtitle_tracks: Vec<TrackOption>,
+    /// The video's display size; place it with [`fit_video`].
+    pub video_size: Option<VideoSize>,
     pub error_text: Option<String>,
+}
+
+/// A rectangle in the shell's units (pixels or points).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Where a video of `size` shows in a `width` x `height` area: as large as
+/// fits, aspect ratio kept, centered. The whole area while the size is unknown.
+pub fn fit_video(size: Option<VideoSize>, width: i32, height: i32) -> VideoRect {
+    let whole = VideoRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let Some(size) = size.filter(|s| s.width > 0 && s.height > 0) else {
+        return whole;
+    };
+    if width <= 0 || height <= 0 {
+        return whole;
+    }
+    let (vw, vh) = (size.width as i64, size.height as i64);
+    let (mut w, mut h) = (width as i64, width as i64 * vh / vw);
+    if h > height as i64 {
+        h = height as i64;
+        w = height as i64 * vw / vh;
+    }
+    VideoRect {
+        x: ((width as i64 - w) / 2) as i32,
+        y: ((height as i64 - h) / 2) as i32,
+        width: w as i32,
+        height: h as i32,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +102,12 @@ pub enum PlayerIntent {
         paths: Vec<PathBuf>,
         start: usize,
     },
+    /// Open media a platform handed over as MRLs, such as `fd://12`, each
+    /// with the title to show.
+    OpenLocations {
+        items: Vec<(String, String)>,
+        start: usize,
+    },
     PlayPause,
     /// A committed seek, such as the end of a seek bar drag.
     SeekTo {
@@ -78,6 +124,10 @@ pub enum PlayerIntent {
     SelectSubtitle {
         id: Option<String>,
     },
+    /// The video surface appeared or went away (mobile shells).
+    VideoSurface {
+        attached: bool,
+    },
 }
 
 impl From<PlayerIntent> for Intent {
@@ -87,6 +137,13 @@ impl From<PlayerIntent> for Intent {
                 items: paths.iter().map(MediaItem::from_path).collect(),
                 start,
             },
+            PlayerIntent::OpenLocations { items, start } => Intent::Open {
+                items: items
+                    .into_iter()
+                    .map(|(mrl, title)| MediaItem::from_mrl(mrl, title))
+                    .collect(),
+                start,
+            },
             PlayerIntent::PlayPause => Intent::PlayPause,
             PlayerIntent::SeekTo { time_us } => Intent::SeekTo { time_us },
             PlayerIntent::SeekBy { delta_us } => Intent::SeekBy { delta_us },
@@ -94,6 +151,7 @@ impl From<PlayerIntent> for Intent {
             PlayerIntent::Previous => Intent::Previous,
             PlayerIntent::SelectAudio { id } => Intent::SelectAudio { id },
             PlayerIntent::SelectSubtitle { id } => Intent::SelectSubtitle { id },
+            PlayerIntent::VideoSurface { attached } => Intent::VideoSurface { attached },
         }
     }
 }
@@ -153,6 +211,7 @@ pub fn present(model: &PlayerModel) -> PlayerScreenState {
         can_next: model.has_next(),
         audio_tracks,
         subtitle_tracks,
+        video_size: model.video_size,
         error_text: model.error.as_ref().map(|e| match e {
             PlayerError::Playback { title } => format::cannot_play(title),
         }),
