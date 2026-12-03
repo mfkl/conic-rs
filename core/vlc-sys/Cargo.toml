@@ -4,6 +4,7 @@ description = "Raw bindings to the pinned prebuilt libvlc 4"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 links = "vlc"
 build = "build.rs"

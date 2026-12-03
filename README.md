@@ -1,6 +1,6 @@
 # conic-rs
 
-One Rust app core over libvlc 4, driving native shells. See [PLAN.md](PLAN.md).
+One Rust app core over libvlc 4, driving native shells.
 
 ## Build and test (Windows, x64)
 
@@ -26,3 +26,7 @@ core/
   player/      queue and playback state machine, libvlc engine
   presenters/  screen states and intents for the shells
 ```
+
+## License
+
+GPL v2 or later; see [LICENSE](LICENSE). VLC is a trademark of VideoLAN.

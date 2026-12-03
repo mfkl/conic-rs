@@ -18,8 +18,11 @@ sha512 = "14e0d68874afb9925ec4782d58a7cc231acc37890874d254ad3ed385fd383612c2493b
 root = "vlc-4.0.0-dev"
 
 [android-arm64-v8a]
-# Staged from M2 on. Built 2026-12-02 by the libvlc-builds prototype pipeline;
-# its libvlc headers are byte-identical to the win64 pin above.
+# Staged from M2 on. Built 2026-12-02 by the libvlc-builds prototype pipeline
+# from VLC b33f2002ff8167be8ac7aa132478c574324e5750 (libvlc_get_changeset()),
+# 31 commits before the win64 pin, none of them touching include/vlc/libvlc*.h
+# or lib/: its libvlc headers are byte-identical to the win64 pin above.
+vlc_commit = "b33f2002ff8167be8ac7aa132478c574324e5750"
 file = "libvlc-android-arm64-v8a-static-cpp.tar.gz"
 mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/libvlc-android-arm64-v8a-static-cpp.tar.gz"
 sha512 = "260c2c5d6eea975b6353d3a09cf78ae1ffba05255536767d9b5f55d8f5c701817933740939a04ad1b148f9f8e4ca6fc22cda78616dd4ec8578b8c1ab25e35258"

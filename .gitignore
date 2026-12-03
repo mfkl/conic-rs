@@ -2,3 +2,4 @@
 /core/target/
 /artifacts*.zip
 __pycache__/
+/PLAN.md

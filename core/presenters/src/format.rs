@@ -1,5 +1,5 @@
-//! User-visible strings. English only for the slice; gettext catalogs come
-//! later (see PLAN.md, String catalog).
+//! User-visible strings. English only for the slice; gettext `.po` catalogs
+//! come later.
 
 use player::Track;
 
