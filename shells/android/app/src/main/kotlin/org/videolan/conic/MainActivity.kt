@@ -1,0 +1,62 @@
+package org.videolan.conic
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import org.videolan.conic.core.Location
+
+class MainActivity : ComponentActivity() {
+    private val vm: PlayerViewModel by viewModels()
+
+    private val pick = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(::open)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Creates the app's own folder on shared storage, readable without a
+        // permission: adb push test clips to Android/data/org.videolan.conic/files.
+        getExternalFilesDir(null)
+        if (savedInstanceState == null) handle(intent)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                PlayerScreenUi(vm, onOpen = { pick.launch(arrayOf("video/*", "audio/*")) })
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handle(intent)
+    }
+
+    /** `adb shell am start -n org.videolan.conic/.MainActivity --es path /sdcard/...` or a VIEW intent. */
+    private fun handle(intent: Intent?) {
+        val path = intent?.getStringExtra("path")
+        if (path != null) {
+            vm.session.openPaths(listOf(path), 0u)
+        } else if (intent?.action == Intent.ACTION_VIEW) {
+            intent.data?.let(::open)
+        }
+    }
+
+    /** Picker and VIEW URIs reach libvlc as a file descriptor. */
+    private fun open(uri: Uri) {
+        val fd = try {
+            contentResolver.openFileDescriptor(uri, "r")?.detachFd()
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val title = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            ?: uri.lastPathSegment.orEmpty()
+        vm.session.openLocations(listOf(Location("fd://$fd", title)), 0u)
+    }
+}

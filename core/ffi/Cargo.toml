@@ -1,0 +1,32 @@
+[package]
+name = "ffi"
+description = "UniFFI exports for the Kotlin and Swift shells, plus the Android surface JNI entry point"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The library Kotlin loads: libconic_ffi.so.
+name = "conic_ffi"
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+# cargo run -p ffi --features bindgen-cli --bin uniffi-bindgen -- generate ...
+name = "uniffi-bindgen"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+player.workspace = true
+presenters.workspace = true
+uniffi = "0.33.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni-sys = "0.3"
+
+[lints]
+workspace = true

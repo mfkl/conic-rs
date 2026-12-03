@@ -1,0 +1,336 @@
+//! What the Kotlin and Swift shells call. The only crate with binding
+//! attributes: the records here mirror the presenters' types, so the rest of
+//! the core stays plain Rust.
+//!
+//! Video never crosses the bindings. On Android the shell hands its
+//! `Surface` to [`android`]'s one JNI entry point, then tells the session
+//! with [`PlayerSession::surface_attached`].
+
+use std::sync::Arc;
+
+use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
+use player::{Clock, EngineError};
+use presenters::{PlayerIntent, PlayerPresenter, PlayerScreenState};
+
+#[cfg(target_os = "android")]
+pub mod android;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum CoreError {
+    Engine(String),
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoreError::Engine(e) => write!(f, "libvlc: {e}"),
+        }
+    }
+}
+
+impl From<EngineError> for CoreError {
+    fn from(e: EngineError) -> Self {
+        CoreError::Engine(e.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PlaybackStatus {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Ended,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct Timepoint {
+    pub time_us: i64,
+    pub length_us: i64,
+    pub rate: f64,
+    /// `None` while the clock is stopped (paused, buffering).
+    pub system_date_us: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TrackOption {
+    /// `None` is the "Off" option.
+    pub id: Option<String>,
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VideoSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VideoRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// The player screen, rendered as is. See `presenters::PlayerScreenState`.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PlayerScreen {
+    pub title: String,
+    pub status: PlaybackStatus,
+    pub shows_pause: bool,
+    pub play_pause_label: String,
+    pub play_pause_enabled: bool,
+    pub timepoint: Option<Timepoint>,
+    pub length_text: String,
+    pub can_seek: bool,
+    pub queue_text: String,
+    pub can_previous: bool,
+    pub can_next: bool,
+    pub audio_tracks: Vec<TrackOption>,
+    pub subtitle_tracks: Vec<TrackOption>,
+    pub video_size: Option<VideoSize>,
+    pub error_text: Option<String>,
+}
+
+impl From<PlayerScreenState> for PlayerScreen {
+    fn from(s: PlayerScreenState) -> Self {
+        use presenters::PlaybackStatus as P;
+        let tracks = |v: Vec<presenters::TrackOption>| {
+            v.into_iter()
+                .map(|t| TrackOption {
+                    id: t.id,
+                    label: t.label,
+                    selected: t.selected,
+                })
+                .collect()
+        };
+        PlayerScreen {
+            title: s.title,
+            status: match s.status {
+                P::Idle => PlaybackStatus::Idle,
+                P::Loading => PlaybackStatus::Loading,
+                P::Playing => PlaybackStatus::Playing,
+                P::Paused => PlaybackStatus::Paused,
+                P::Ended => PlaybackStatus::Ended,
+                P::Error => PlaybackStatus::Error,
+            },
+            shows_pause: s.play_pause.shows_pause,
+            play_pause_label: s.play_pause.label,
+            play_pause_enabled: s.play_pause.enabled,
+            timepoint: s.timepoint.map(Timepoint::from),
+            length_text: s.length_text,
+            can_seek: s.can_seek,
+            queue_text: s.queue_text,
+            can_previous: s.can_previous,
+            can_next: s.can_next,
+            audio_tracks: tracks(s.audio_tracks),
+            subtitle_tracks: tracks(s.subtitle_tracks),
+            video_size: s.video_size.map(|v| VideoSize {
+                width: v.width,
+                height: v.height,
+            }),
+            error_text: s.error_text,
+        }
+    }
+}
+
+impl From<player::Timepoint> for Timepoint {
+    fn from(t: player::Timepoint) -> Self {
+        Timepoint {
+            time_us: t.time_us,
+            length_us: t.length_us,
+            rate: t.rate,
+            system_date_us: t.system_date_us,
+        }
+    }
+}
+
+impl From<Timepoint> for player::Timepoint {
+    fn from(t: Timepoint) -> Self {
+        player::Timepoint {
+            time_us: t.time_us,
+            length_us: t.length_us,
+            rate: t.rate,
+            system_date_us: t.system_date_us,
+        }
+    }
+}
+
+/// Receives every new screen state, on the player thread.
+#[uniffi::export(with_foreign)]
+pub trait ScreenObserver: Send + Sync {
+    fn on_screen(&self, screen: PlayerScreen);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Location {
+    /// An MRL such as `fd://12` or `file:///...`.
+    pub mrl: String,
+    pub title: String,
+}
+
+/// One player: its thread, libvlc instance and video surface.
+#[derive(uniffi::Object)]
+pub struct PlayerSession {
+    presenter: PlayerPresenter,
+    #[cfg(target_os = "android")]
+    surface_id: u64,
+}
+
+#[uniffi::export]
+impl PlayerSession {
+    /// Start a player. `libvlc_args` go to `libvlc_new`.
+    #[uniffi::constructor]
+    pub fn new(
+        observer: Arc<dyn ScreenObserver>,
+        libvlc_args: Vec<String>,
+    ) -> Result<Arc<Self>, CoreError> {
+        #[cfg(target_os = "android")]
+        let (surface_id, surface) = android::register();
+        let options = VlcOptions {
+            args: libvlc_args,
+            #[cfg(target_os = "android")]
+            video: VideoOutput::Android(surface),
+            #[cfg(not(target_os = "android"))]
+            video: VideoOutput::Own,
+        };
+        let presenter = PlayerPresenter::start(
+            move |sink| VlcEngine::new(sink, options),
+            VlcClock,
+            move |state| observer.on_screen(state.into()),
+        )?;
+        // No surface until the shell's SurfaceView exists: loads wait for it.
+        #[cfg(target_os = "android")]
+        presenter.send(PlayerIntent::VideoSurface { attached: false });
+        Ok(Arc::new(PlayerSession {
+            presenter,
+            #[cfg(target_os = "android")]
+            surface_id,
+        }))
+    }
+
+    /// The id to pass to the JNI `attach` entry point with the `Surface`.
+    pub fn surface_id(&self) -> u64 {
+        #[cfg(target_os = "android")]
+        return self.surface_id;
+        #[cfg(not(target_os = "android"))]
+        0
+    }
+
+    pub fn open_paths(&self, paths: Vec<String>, start: u32) {
+        self.send(PlayerIntent::OpenFiles {
+            paths: paths.into_iter().map(Into::into).collect(),
+            start: start as usize,
+        });
+    }
+
+    pub fn open_locations(&self, items: Vec<Location>, start: u32) {
+        self.send(PlayerIntent::OpenLocations {
+            items: items.into_iter().map(|l| (l.mrl, l.title)).collect(),
+            start: start as usize,
+        });
+    }
+
+    pub fn play_pause(&self) {
+        self.send(PlayerIntent::PlayPause);
+    }
+
+    pub fn seek_to(&self, time_us: i64) {
+        self.send(PlayerIntent::SeekTo { time_us });
+    }
+
+    pub fn seek_by(&self, delta_us: i64) {
+        self.send(PlayerIntent::SeekBy { delta_us });
+    }
+
+    pub fn next(&self) {
+        self.send(PlayerIntent::Next);
+    }
+
+    pub fn previous(&self) {
+        self.send(PlayerIntent::Previous);
+    }
+
+    pub fn select_audio(&self, id: String) {
+        self.send(PlayerIntent::SelectAudio { id });
+    }
+
+    pub fn select_subtitle(&self, id: Option<String>) {
+        self.send(PlayerIntent::SelectSubtitle { id });
+    }
+
+    /// Call after handing the new `Surface` to the JNI `attach` entry point.
+    pub fn surface_attached(&self) {
+        self.send(PlayerIntent::VideoSurface { attached: true });
+    }
+
+    /// Call from `surfaceDestroyed`: returns once libvlc stopped rendering to
+    /// the surface (or after 2 s).
+    pub fn surface_destroyed(&self) {
+        self.send(PlayerIntent::VideoSurface { attached: false });
+        #[cfg(target_os = "android")]
+        android::detach(self.surface_id, std::time::Duration::from_secs(2));
+    }
+}
+
+impl PlayerSession {
+    fn send(&self, intent: PlayerIntent) {
+        self.presenter.send(intent);
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for PlayerSession {
+    fn drop(&mut self) {
+        android::unregister(self.surface_id);
+    }
+}
+
+/// libvlc's clock, which timepoints are dated with, in microseconds.
+#[uniffi::export]
+pub fn clock_now_us() -> i64 {
+    VlcClock.now_us()
+}
+
+/// The time to show at `now_us`.
+#[uniffi::export]
+pub fn time_at(timepoint: Timepoint, now_us: i64) -> i64 {
+    player::Timepoint::from(timepoint).time_at(now_us)
+}
+
+/// The seek bar position (0 to 1) at `now_us`, if the length is known.
+#[uniffi::export]
+pub fn position_at(timepoint: Timepoint, now_us: i64) -> Option<f64> {
+    player::Timepoint::from(timepoint).position_at(now_us)
+}
+
+/// "1:23" or "1:02:03".
+#[uniffi::export]
+pub fn format_time(time_us: i64) -> String {
+    presenters::format::format_time(time_us)
+}
+
+/// Where the video shows in an area of `width` x `height`.
+#[uniffi::export]
+pub fn fit_video(size: Option<VideoSize>, width: i32, height: i32) -> VideoRect {
+    let r = presenters::fit_video(
+        size.map(|s| player::VideoSize {
+            width: s.width,
+            height: s.height,
+        }),
+        width,
+        height,
+    );
+    VideoRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    }
+}
