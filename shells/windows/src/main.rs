@@ -1,6 +1,6 @@
 //! Conic for Windows: a Win32 shell over the Rust core and libvlc 4.
 //!
-//!     conic [--no-audio] [file...]
+//!     conic [--no-audio] [file... | folder]
 //!     conic --smoke [--no-audio] <clip>   play, pause, seek, resume; exit 1 on failure
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -9,6 +9,7 @@ mod app;
 mod bar;
 mod gfx;
 mod layered;
+mod list;
 mod win;
 
 use std::path::PathBuf;

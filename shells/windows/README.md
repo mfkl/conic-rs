@@ -13,8 +13,8 @@ and 7-Zip):
 
 Then, from this folder:
 
-    cargo run -- [--no-audio] <file>...
-    cargo run --release -- [--no-audio] <file>...
+    cargo run -- [--no-audio] <file>... | <folder>
+    cargo run --release -- [--no-audio] <file>... | <folder>
 
 `cargo run` goes through `engine/with-libvlc.cmd`, which puts the staged
 libvlc on `PATH` (see `.cargo/config.toml`). To run `target\...\conic.exe`
@@ -36,12 +36,15 @@ clip of 10 s or more.
 | Input | Action |
 | --- | --- |
 | Command line, Ctrl+O, drag and drop | Open files (several make a queue) |
+| Command line, Ctrl+Shift+O, drag and drop | Open a folder: its media files as a list |
+| Enter, double-click (list) | Play the folder from that file |
+| Esc, Backspace | Back from the player to the folder (pauses) |
 | Space | Play / pause |
 | Left / Right | Back / forward 10 s |
 | P / N | Previous / next in the queue |
 | F, double-click | Full screen |
-| Esc | Leave full screen |
-| Right-click | Menu: open, audio track, subtitle track, full screen |
+| Esc | Leave full screen (before going back) |
+| Right-click | Menu: open file or folder, back, audio track, subtitle track, full screen |
 | Seek bar | Click or drag |
 
 The control bar hides after 3 s without mouse activity while playing, and
@@ -62,7 +65,15 @@ in `core/presenters/src/desktop/chrome.rs`, with its tests.
   `UpdateLayeredWindow` (per-pixel alpha), as in conic's `LayeredWindow.cs`.
   A child window would be covered by libvlc's video surface.
 - `gfx.rs`: Direct2D 1.0 and DirectWrite factories and drawing helpers.
+- `list.rs`: the folder screen, a standard virtual list view (report view,
+  `LVS_OWNERDATA`) as in conic's `Controls.cs`. The core's
+  `FolderPresenter` gives the rows' text and the thumbnail files; libvlc 4's
+  thumbnailer makes them as PNG files in `%LOCALAPPDATA%\Conic\thumbnails`,
+  and WIC scales them into the list's image list. Screen readers read the
+  list view as is.
 - `win.rs`: DPI helpers.
+- `conic.manifest`, embedded by `build.rs`: Common Controls 6, for the list
+  view's system look.
 
 While playing, the seek bar animates on a 16 ms timer from the presenter's
 `Timepoint` and libvlc's clock, and redraws only when the knob's pixel or the
@@ -74,3 +85,5 @@ displayed second changes.
 - Icons are simple shapes, not conic's path icons.
 - No volume control.
 - Not yet run on Windows 7.
+- The folder list shows one folder, without its subfolders, and does not
+  follow the item playing when you come back to it.

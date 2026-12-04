@@ -1,6 +1,7 @@
 //! The player window: a main window with the standard frame, a black child
 //! window libvlc renders into, and the control bar as an owned layered
-//! popup over the bottom of the video.
+//! popup over the bottom of the video. Opening a folder shows its media in
+//! a list view instead ([`crate::list`]); Esc goes back to it.
 //!
 //! The presenter's callback runs on the player thread: it stores the latest
 //! screen state and posts a message, so this thread only ever reads the
@@ -13,9 +14,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use player::Clock;
+use player::thumbnails::Thumbnailer;
 use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
-use presenters::desktop::{ChromeInput, ChromeVisibility, labels};
-use presenters::{PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption};
+use presenters::desktop::{ChromeInput, ChromeVisibility, Navigator, Screen, labels};
+use presenters::{
+    FolderPresenter, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
+};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW,
@@ -26,14 +30,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP, LVN_ITEMACTIVATE, LVN_KEYDOWN, NMHDR, NMITEMACTIVATE,
+    NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVKEYDOWN,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SPACE,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FileOpenDialog, HDROP, IFileOpenDialog, SIGDN_FILESYSPATH,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, HDROP, IFileOpenDialog,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -41,9 +50,11 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::bar::{self, Part, View};
 use crate::gfx::Graphics;
 use crate::layered::LayeredSurface;
+use crate::list::FolderList;
 use crate::win;
 
 const WM_PLAYER_STATE: u32 = WM_APP + 1;
+const WM_THUMBNAILS: u32 = WM_APP + 2;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CHROME: usize = 1;
@@ -52,6 +63,10 @@ const TIMER_ANIMATE: usize = 2;
 const ANIMATE_PERIOD_MS: u32 = 16;
 const ID_OPEN: usize = 100;
 const ID_FULL_SCREEN: usize = 101;
+const ID_OPEN_FOLDER: usize = 102;
+const ID_BACK: usize = 103;
+/// Thumbnails are made this big and scaled to the list's size.
+const THUMBNAIL_SIZE: (u32, u32) = (256, 144);
 const ID_AUDIO: usize = 1000;
 const ID_SUBTITLE: usize = 2000;
 const SKIP_US: i64 = 10_000_000;
@@ -65,7 +80,11 @@ fn app() -> Option<Rc<App>> {
     APP.with(|a| a.borrow().clone())
 }
 
+/// A thumbnailer answer: the request's key and the file, if any.
+type ThumbnailReady = (u64, Option<PathBuf>);
+
 pub struct Options {
+    /// Files to play, or one folder to list.
     pub files: Vec<PathBuf>,
     pub smoke: bool,
     pub vlc_args: Vec<String>,
@@ -107,6 +126,12 @@ struct App {
     animating: Cell<bool>,
     smoke: RefCell<Option<Smoke>>,
     exit_code: Cell<i32>,
+    list: FolderList,
+    /// Made when the first folder opens, with its thumbnailer.
+    folder: RefCell<Option<FolderPresenter<Thumbnailer>>>,
+    /// Thumbnails from libvlc's threads, until the UI thread takes them.
+    thumbnails: Arc<Mutex<Vec<ThumbnailReady>>>,
+    nav: RefCell<Navigator>,
 }
 
 fn now_us() -> i64 {
@@ -169,6 +194,7 @@ pub fn run(options: Options) -> Result<i32> {
             None,
         )?;
 
+        let list = FolderList::new(main, instance, win::dpi_of(main))?;
         let app = Rc::new(App {
             main,
             video,
@@ -187,6 +213,10 @@ pub fn run(options: Options) -> Result<i32> {
             animating: Cell::new(false),
             smoke: RefCell::new(None),
             exit_code: Cell::new(0),
+            list,
+            folder: RefCell::new(None),
+            thumbnails: Arc::default(),
+            nav: RefCell::default(),
         });
         APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
@@ -238,12 +268,7 @@ pub fn run(options: Options) -> Result<i32> {
                 target_us: 0,
             });
         }
-        if !options.files.is_empty() {
-            app.send(PlayerIntent::OpenFiles {
-                paths: options.files,
-                start: 0,
-            });
-        }
+        app.open_paths(options.files);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -261,6 +286,20 @@ fn notify(main: isize) {
     // SAFETY: posting to a window of this process; if it is gone, the post
     // fails harmlessly.
     let _ = unsafe { PostMessageW(Some(HWND(main as _)), WM_PLAYER_STATE, WPARAM(0), LPARAM(0)) };
+}
+
+/// From a thumbnailer thread: tell the window thumbnails are waiting.
+fn notify_thumbnails(main: isize) {
+    // SAFETY: as in notify.
+    let _ = unsafe { PostMessageW(Some(HWND(main as _)), WM_THUMBNAILS, WPARAM(0), LPARAM(0)) };
+}
+
+/// Where thumbnails are kept between runs.
+fn thumbnail_cache() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Conic")
+        .join("thumbnails")
 }
 
 unsafe fn register(
@@ -431,6 +470,14 @@ impl App {
                     self.on_state(state);
                 }
             }
+            WM_THUMBNAILS => self.on_thumbnails(),
+            WM_NOTIFY => return self.on_notify(lparam),
+            WM_SETFOCUS if self.nav.borrow().screen() == Screen::Folder => {
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = SetFocus(Some(self.list.hwnd));
+                }
+            }
             WM_TIMER if wparam.0 == TIMER_CHROME => self.tick_chrome(),
             WM_TIMER if wparam.0 == TIMER_ANIMATE => self.tick_animate(),
             WM_KEYDOWN => {
@@ -438,7 +485,7 @@ impl App {
                     return None;
                 }
             }
-            WM_LBUTTONDBLCLK => self.toggle_full_screen(),
+            WM_LBUTTONDBLCLK if self.on_player() => self.toggle_full_screen(),
             WM_MOUSEMOVE => self.chrome.borrow_mut().activity(now_us()),
             WM_CONTEXTMENU => self.show_menu(lparam),
             WM_DROPFILES => self.drop_files(HDROP(wparam.0 as _)),
@@ -456,11 +503,18 @@ impl App {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                let folder = self.folder.borrow();
+                let state = folder
+                    .as_ref()
+                    .map(|f| f.state().clone())
+                    .unwrap_or_default();
+                self.list.set_dpi(win::dpi_of(self.main), &state);
             }
             WM_DESTROY => {
                 // Stop the player (and libvlc's video output) while the
-                // video window still exists.
+                // video window still exists, and the thumbnailer's threads.
                 self.presenter.borrow_mut().take();
+                self.folder.borrow_mut().take();
                 // SAFETY: no preconditions.
                 unsafe { PostQuitMessage(0) };
             }
@@ -478,7 +532,9 @@ impl App {
         *self.state.borrow_mut() = Some(state);
         // SAFETY: our own windows.
         unsafe {
-            let _ = SetWindowTextW(self.main, &HSTRING::from(title));
+            if self.on_player() {
+                let _ = SetWindowTextW(self.main, &HSTRING::from(title));
+            }
             if repaint {
                 let _ = InvalidateRect(Some(self.video), None, true);
             }
@@ -489,14 +545,17 @@ impl App {
         self.smoke_tick(now);
     }
 
-    /// The video fills the client area; the bar follows its bottom.
+    /// The video, or the list, fills the client area; the bar follows its
+    /// bottom.
     fn layout(&self) {
         let mut rc = RECT::default();
         // SAFETY: our own windows.
         unsafe {
             let _ = GetClientRect(self.main, &mut rc);
             let _ = MoveWindow(self.video, 0, 0, rc.right, rc.bottom, true);
+            let _ = MoveWindow(self.list.hwnd, 0, 0, rc.right, rc.bottom, true);
         }
+        self.list.fit_columns();
         self.place_bar();
     }
 
@@ -618,6 +677,16 @@ impl App {
     }
 
     fn update_chrome(&self, now: i64) {
+        if !self.on_player() {
+            self.show_bar(false);
+            if self.animating.replace(false) {
+                // SAFETY: our own window's timer.
+                unsafe {
+                    let _ = KillTimer(Some(self.main), TIMER_ANIMATE);
+                }
+            }
+            return;
+        }
         let p = self.cursor();
         let status = self.status();
         let (over_bar, dragging) = {
@@ -686,8 +755,9 @@ impl App {
     fn on_key(&self, vk: u16) -> bool {
         let now = now_us();
         self.chrome.borrow_mut().activity(now);
-        // SAFETY: no preconditions.
-        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        if self.on_global_key(vk) {
+            return true;
+        }
         match vk {
             v if v == VK_SPACE.0 => self.send(PlayerIntent::PlayPause),
             v if v == VK_LEFT.0 => self.send(PlayerIntent::SeekBy { delta_us: -SKIP_US }),
@@ -695,12 +765,8 @@ impl App {
             v if v == u16::from(b'N') => self.send(PlayerIntent::Next),
             v if v == u16::from(b'P') => self.send(PlayerIntent::Previous),
             v if v == u16::from(b'F') => self.toggle_full_screen(),
-            v if v == u16::from(b'O') && ctrl => self.open_dialog(),
-            v if v == VK_ESCAPE.0 => {
-                if self.full_screen.get() {
-                    self.toggle_full_screen();
-                }
-            }
+            v if v == VK_ESCAPE.0 && self.full_screen.get() => self.toggle_full_screen(),
+            v if v == VK_ESCAPE.0 || v == VK_BACK.0 => self.back(),
             _ => return false,
         }
         self.update_chrome(now);
@@ -876,6 +942,8 @@ impl App {
         } else {
             (win::x_of(lparam), win::y_of(lparam))
         };
+        let on_player = self.on_player();
+        let can_go_back = self.nav.borrow().can_go_back();
         let state = self.state.borrow().clone();
         let audio = state
             .as_ref()
@@ -891,16 +959,32 @@ impl App {
                 return;
             };
             let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, &HSTRING::from(labels::OPEN_FILES));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add_tracks(menu, labels::AUDIO, &audio, ID_AUDIO);
-            add_tracks(menu, labels::SUBTITLES, &subtitles, ID_SUBTITLE);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let fs = if self.full_screen.get() {
-                labels::EXIT_FULL_SCREEN
-            } else {
-                labels::FULL_SCREEN
-            };
-            let _ = AppendMenuW(menu, MF_STRING, ID_FULL_SCREEN, &HSTRING::from(fs));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_OPEN_FOLDER,
+                &HSTRING::from(labels::OPEN_FOLDER),
+            );
+            if can_go_back {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    ID_BACK,
+                    &HSTRING::from(labels::BACK_TO_FOLDER),
+                );
+            }
+            if on_player {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                add_tracks(menu, labels::AUDIO, &audio, ID_AUDIO);
+                add_tracks(menu, labels::SUBTITLES, &subtitles, ID_SUBTITLE);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let fs = if self.full_screen.get() {
+                    labels::EXIT_FULL_SCREEN
+                } else {
+                    labels::FULL_SCREEN
+                };
+                let _ = AppendMenuW(menu, MF_STRING, ID_FULL_SCREEN, &HSTRING::from(fs));
+            }
             self.menu_open.set(true);
             let command = TrackPopupMenuEx(
                 menu,
@@ -916,6 +1000,8 @@ impl App {
         };
         match command {
             ID_OPEN => self.open_dialog(),
+            ID_OPEN_FOLDER => self.open_folder_dialog(),
+            ID_BACK => self.back(),
             ID_FULL_SCREEN => self.toggle_full_screen(),
             c if (ID_AUDIO..ID_AUDIO + audio.len()).contains(&c) => {
                 if let Some(id) = audio[c - ID_AUDIO].id.clone() {
@@ -934,9 +1020,189 @@ impl App {
     fn open_dialog(&self) {
         // SAFETY: the dialog is modal on our window; the strings outlive it.
         let paths = unsafe { pick_files(self.main) }.unwrap_or_default();
-        if !paths.is_empty() {
-            self.send(PlayerIntent::OpenFiles { paths, start: 0 });
+        self.play(paths);
+    }
+
+    fn open_folder_dialog(&self) {
+        // SAFETY: the dialog is modal on our window.
+        if let Ok(Some(dir)) = unsafe { pick_folder(self.main) } {
+            self.open_folder(&dir);
         }
+    }
+
+    /// From the command line or a drop: one folder lists it, files play.
+    fn open_paths(&self, paths: Vec<PathBuf>) {
+        match paths.as_slice() {
+            [dir] if dir.is_dir() => self.open_folder(dir),
+            _ => self.play(paths),
+        }
+    }
+
+    fn play(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.send(PlayerIntent::OpenFiles { paths, start: 0 });
+        self.nav.borrow_mut().media_opened();
+        self.show_screen();
+    }
+
+    fn on_player(&self) -> bool {
+        self.nav.borrow().screen() == Screen::Player
+    }
+
+    fn open_folder(&self, dir: &std::path::Path) {
+        {
+            let mut folder = self.folder.borrow_mut();
+            let folder = folder.get_or_insert_with(|| {
+                let inbox = self.thumbnails.clone();
+                let target = self.main.0 as isize;
+                let (w, h) = THUMBNAIL_SIZE;
+                // Without a thumbnailer the list still works, with no
+                // pictures.
+                let thumbnailer =
+                    Thumbnailer::new(&[], thumbnail_cache(), w, h, move |key, file| {
+                        inbox.lock().unwrap().push((key, file));
+                        notify_thumbnails(target);
+                    })
+                    .ok();
+                FolderPresenter::new(thumbnailer)
+            });
+            folder.open(dir);
+        }
+        // Shared from here: the list view asks for its rows' text while it
+        // shows them.
+        if let Some(folder) = self.folder.borrow().as_ref() {
+            self.list.show(folder.state());
+        }
+        self.nav.borrow_mut().folder_opened();
+        self.show_screen();
+    }
+
+    /// Show the navigator's screen: the list, or the video and its bar.
+    fn show_screen(&self) {
+        let on_player = self.on_player();
+        let title = if on_player {
+            self.state
+                .borrow()
+                .as_ref()
+                .map_or_else(|| labels::titled(""), labels::window_title)
+        } else {
+            let folder = self.folder.borrow();
+            labels::titled(folder.as_ref().map_or("", |f| f.state().title.as_str()))
+        };
+        // SAFETY: our own windows.
+        unsafe {
+            let (show, hide) = if on_player {
+                (self.video, self.list.hwnd)
+            } else {
+                (self.list.hwnd, self.video)
+            };
+            let _ = ShowWindow(show, SW_SHOW);
+            let _ = ShowWindow(hide, SW_HIDE);
+            let _ = SetFocus(Some(if on_player { self.main } else { self.list.hwnd }));
+            let _ = SetWindowTextW(self.main, &HSTRING::from(title));
+        }
+        self.chrome.borrow_mut().activity(now_us());
+        self.update_chrome(now_us());
+    }
+
+    /// Esc or Backspace on the player: back to the folder, if one is open.
+    fn back(&self) {
+        let (changed, intent) = self.nav.borrow_mut().back(self.status());
+        if let Some(intent) = intent {
+            self.send(intent);
+        }
+        if changed {
+            self.show_screen();
+        }
+    }
+
+    /// Keys that work on every screen. Returns whether `vk` was one.
+    fn on_global_key(&self, vk: u16) -> bool {
+        // SAFETY: no preconditions.
+        let (ctrl, shift) = unsafe {
+            (
+                GetKeyState(VK_CONTROL.0 as i32) < 0,
+                GetKeyState(VK_SHIFT.0 as i32) < 0,
+            )
+        };
+        match vk {
+            v if v == u16::from(b'O') && ctrl && shift => self.open_folder_dialog(),
+            v if v == u16::from(b'O') && ctrl => self.open_dialog(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_thumbnails(&self) {
+        let ready = std::mem::take(&mut *self.thumbnails.lock().unwrap());
+        let changed: Vec<(usize, PathBuf)> = {
+            let mut folder = self.folder.borrow_mut();
+            let Some(folder) = folder.as_mut() else {
+                return;
+            };
+            ready
+                .into_iter()
+                .filter_map(|(key, file)| {
+                    let row = folder.thumbnail_ready(key, file)?;
+                    Some((row, folder.state().rows[row].thumbnail.clone()?))
+                })
+                .collect()
+        };
+        for (row, file) in changed {
+            self.list.thumbnail_changed(row, &file);
+        }
+    }
+
+    /// The list view's notifications.
+    fn on_notify(&self, lparam: LPARAM) -> Option<LRESULT> {
+        // SAFETY: WM_NOTIFY's lParam points to an NMHDR, and to the larger
+        // struct its code names.
+        let header = unsafe { &*(lparam.0 as *const NMHDR) };
+        if header.hwndFrom != self.list.hwnd {
+            return None;
+        }
+        match header.code {
+            LVN_GETDISPINFOW => {
+                // SAFETY: see above.
+                let info = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+                if let Some(folder) = self.folder.borrow().as_ref() {
+                    self.list.display_info(info, folder.state());
+                }
+            }
+            LVN_GETEMPTYMARKUP => {
+                // SAFETY: see above.
+                let markup = unsafe { &mut *(lparam.0 as *mut NMLVEMPTYMARKUP) };
+                let shown = self
+                    .folder
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|f| FolderList::empty_markup(markup, f.state()));
+                return Some(LRESULT(shown as isize));
+            }
+            LVN_ITEMACTIVATE => {
+                // SAFETY: see above.
+                let item = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                let intent = self
+                    .folder
+                    .borrow()
+                    .as_ref()
+                    .and_then(|f| f.activate(usize::try_from(item.iItem).ok()?));
+                if let Some(intent) = intent {
+                    self.send(intent);
+                    self.nav.borrow_mut().media_opened();
+                    self.show_screen();
+                }
+            }
+            LVN_KEYDOWN => {
+                // SAFETY: see above.
+                let key = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) };
+                self.on_global_key(key.wVKey);
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
     }
 
     fn drop_files(&self, drop: HDROP) {
@@ -952,9 +1218,7 @@ impl App {
             }
             DragFinish(drop);
         }
-        if !paths.is_empty() {
-            self.send(PlayerIntent::OpenFiles { paths, start: 0 });
-        }
+        self.open_paths(paths);
     }
 
     fn smoke_tick(&self, now: i64) {
@@ -1041,6 +1305,23 @@ unsafe fn add_tracks(menu: HMENU, label: &str, tracks: &[TrackOption], first_id:
             MF_POPUP
         };
         let _ = AppendMenuW(menu, flags, sub.0 as usize, &HSTRING::from(label));
+    }
+}
+
+unsafe fn pick_folder(owner: HWND) -> Result<Option<PathBuf>> {
+    // SAFETY: COM calls on an STA thread.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let options = dialog.GetOptions()?;
+        dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        if dialog.Show(Some(owner)).is_err() {
+            return Ok(None);
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(name.0 as _));
+        Ok(path)
     }
 }
 
