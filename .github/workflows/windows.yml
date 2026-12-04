@@ -55,7 +55,7 @@ jobs:
       - name: Build (Windows 7)
         run: >
           cargo +${{ env.WIN7_NIGHTLY }} build --locked --release
-          -Zbuild-std=std,panic_abort --target x86_64-win7-windows-msvc
+          "-Zbuild-std=std,panic_abort" --target x86_64-win7-windows-msvc
       - name: Check the Windows 7 build's imports
         run: python check_win7_imports.py target/x86_64-win7-windows-msvc/release/conic.exe
       - uses: actions/upload-artifact@v4
