@@ -404,3 +404,17 @@ pub fn fit_video(size: Option<VideoSize>, width: i32, height: i32) -> VideoRect 
         height: r.height,
     }
 }
+
+/// Panic on purpose, to check what a crash report shows: on the calling
+/// thread, or on a thread of the core's own like the player thread. The app
+/// reaches it only from a debuggable build.
+#[uniffi::export]
+pub fn panic_for_test(on_core_thread: bool) {
+    if on_core_thread {
+        let _ = std::thread::Builder::new()
+            .name("panic-test".into())
+            .spawn(|| panic!("panic_for_test on a core thread"));
+    } else {
+        panic!("panic_for_test on the calling thread");
+    }
+}

@@ -19,3 +19,8 @@ presenters = { path = "presenters" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+# Line tables only: crash reports symbolize to file and line with the
+# unstripped libraries; apps strip them when they package.
+debug = "line-tables-only"

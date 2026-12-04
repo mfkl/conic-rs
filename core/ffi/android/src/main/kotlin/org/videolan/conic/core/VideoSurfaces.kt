@@ -20,7 +20,11 @@ object VideoSurfaces {
         System.loadLibrary("conic_ffi")
     }
 
-    /** Call before creating a [PlayerSession]. */
+    /**
+     * Call once the process starts (`Application.onCreate`), and in any case
+     * before creating a [PlayerSession]. From then on a Rust panic, on any
+     * thread, crashes the app with the panic message and native frames.
+     */
     fun load() = Unit
 
     /** Give [session] this surface to render to, then tell it. */

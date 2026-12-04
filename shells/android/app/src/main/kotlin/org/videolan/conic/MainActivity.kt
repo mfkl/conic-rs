@@ -1,6 +1,7 @@
 package org.videolan.conic
 
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -11,6 +12,7 @@ import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import org.videolan.conic.core.Location
+import org.videolan.conic.core.panicForTest
 
 class MainActivity : ComponentActivity() {
     private val vm: PlayerViewModel by viewModels()
@@ -39,6 +41,13 @@ class MainActivity : ComponentActivity() {
 
     /** `adb shell am start -n org.videolan.conic/.MainActivity --es path /sdcard/...` or a VIEW intent. */
     private fun handle(intent: Intent?) {
+        // Debuggable builds: `--es panic caller` or `--es panic thread` crash
+        // the core on purpose, to check crash reports.
+        val panic = intent?.getStringExtra("panic")
+        if (panic != null && applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            panicForTest(panic == "thread")
+            return
+        }
         val path = intent?.getStringExtra("path")
         if (path != null) {
             vm.session.openPaths(listOf(path), 0u)
