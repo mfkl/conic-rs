@@ -49,6 +49,7 @@ import org.videolan.conic.core.VideoSize
 import org.videolan.conic.core.VideoSurfaces
 import org.videolan.conic.core.clockNowUs
 import org.videolan.conic.core.fitVideo
+import org.videolan.conic.core.playerLabels
 import org.videolan.conic.core.formatTime
 import org.videolan.conic.core.positionAt
 import org.videolan.conic.core.timeAt
@@ -110,6 +111,7 @@ private fun Controls(session: PlayerSession, screen: PlayerScreen?, onOpen: () -
             }
         }
     }
+    val labels = remember { playerLabels() }
     var dragging by remember { mutableStateOf<Float?>(null) }
     val position = timepoint?.let { positionAt(it, now) }?.toFloat() ?: 0f
     val timeText = timepoint?.let { formatTime(timeAt(it, now)) } ?: formatTime(0)
@@ -144,7 +146,7 @@ private fun Controls(session: PlayerSession, screen: PlayerScreen?, onOpen: () -
         ) {
             TextButton(onClick = onOpen) { Text("Open") }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Glyph("⏮", "Previous", screen?.canPrevious == true) { session.previous() }
+                Glyph("⏮", labels.previous, screen?.canPrevious == true) { session.previous() }
                 Glyph("↺", "Back 10 seconds", screen?.canSeek == true) { session.seekBy(-TEN_SECONDS_US) }
                 FilledIconButton(
                     onClick = { session.playPause() },
@@ -153,7 +155,7 @@ private fun Controls(session: PlayerSession, screen: PlayerScreen?, onOpen: () -
                     modifier = Modifier.semantics { contentDescription = screen?.playPauseLabel ?: "" },
                 ) { Text(if (screen?.showsPause == true) "⏸" else "▶", fontSize = 20.sp) }
                 Glyph("↻", "Forward 10 seconds", screen?.canSeek == true) { session.seekBy(TEN_SECONDS_US) }
-                Glyph("⏭", "Next", screen?.canNext == true) { session.next() }
+                Glyph("⏭", labels.next, screen?.canNext == true) { session.next() }
             }
             Row {
                 Tracks("Audio", screen?.audioTracks.orEmpty()) { it.id?.let(session::selectAudio) }

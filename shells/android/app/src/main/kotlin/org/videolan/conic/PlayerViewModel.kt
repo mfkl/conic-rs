@@ -7,7 +7,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import org.videolan.conic.core.NowPlaying
 import org.videolan.conic.core.PlatformRequest
 import org.videolan.conic.core.PlayerScreen
 import org.videolan.conic.core.PlayerSession
@@ -16,7 +19,8 @@ import org.videolan.conic.core.VideoSurfaces
 
 /**
  * Holds the core's player session and its latest screen state, and performs
- * the platform requests the core makes. No logic.
+ * the platform requests the core makes. Starts the [PlaybackService] when the
+ * core says playback must keep the app running. No logic.
  */
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _screen = MutableStateFlow<PlayerScreen?>(null)
@@ -42,6 +46,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             emptyList(),
             app.filesDir.path,
         )
+        Playback.attach(session, screen)
+        viewModelScope.launch {
+            screen.map { it?.nowPlaying }.distinctUntilChanged().collect {
+                if (it == NowPlaying.PLAYING) Playback.startService(app)
+            }
+        }
         val effects = PlatformEffects(app)
         viewModelScope.launch(Dispatchers.IO) {
             for (request in requests) {
@@ -51,6 +61,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        Playback.detach(getApplication())
         requests.close()
         session.destroy()
     }

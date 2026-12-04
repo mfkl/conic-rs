@@ -48,6 +48,33 @@ pub enum PlaybackStatus {
     Error,
 }
 
+/// See `presenters::NowPlaying`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NowPlaying {
+    Hidden,
+    Playing,
+    Paused,
+}
+
+/// Fixed labels a shell shows, beside the screen's own.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PlayerLabels {
+    pub previous: String,
+    pub next: String,
+    /// The notification channel's name.
+    pub playback: String,
+}
+
+#[uniffi::export]
+pub fn player_labels() -> PlayerLabels {
+    use presenters::format;
+    PlayerLabels {
+        previous: format::PREVIOUS.to_owned(),
+        next: format::NEXT.to_owned(),
+        playback: format::PLAYBACK.to_owned(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
 pub struct Timepoint {
     pub time_us: i64,
@@ -97,6 +124,7 @@ pub struct PlayerScreen {
     pub subtitle_tracks: Vec<TrackOption>,
     pub video_size: Option<VideoSize>,
     pub error_text: Option<String>,
+    pub now_playing: NowPlaying,
 }
 
 impl From<PlayerScreenState> for PlayerScreen {
@@ -137,6 +165,11 @@ impl From<PlayerScreenState> for PlayerScreen {
                 height: v.height,
             }),
             error_text: s.error_text,
+            now_playing: match s.now_playing {
+                presenters::NowPlaying::Hidden => NowPlaying::Hidden,
+                presenters::NowPlaying::Playing => NowPlaying::Playing,
+                presenters::NowPlaying::Paused => NowPlaying::Paused,
+            },
         }
     }
 }

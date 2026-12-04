@@ -10,7 +10,8 @@ use player::{
 };
 use presenters::format::{format_length, format_queue_position, format_time, track_label};
 use presenters::{
-    PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption, present,
+    NowPlaying, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
+    present,
 };
 
 const S: i64 = 1_000_000;
@@ -310,4 +311,23 @@ mod fit {
         assert_eq!(fit_video(None, 800, 600), whole);
         assert_eq!(fit_video(size(0, 0), 800, 600), whole);
     }
+}
+
+#[test]
+fn now_playing_keeps_the_app_running_only_while_it_plays() {
+    assert_eq!(screen(&Player::new()).now_playing, NowPlaying::Hidden);
+    let mut p = player_with(1);
+    assert_eq!(screen(&p).now_playing, NowPlaying::Playing, "opening");
+    engine(&mut p, EngineEvent::State(EngineState::Playing));
+    assert_eq!(screen(&p).now_playing, NowPlaying::Playing);
+    engine(&mut p, EngineEvent::State(EngineState::Paused));
+    assert_eq!(screen(&p).now_playing, NowPlaying::Paused);
+    engine(
+        &mut p,
+        EngineEvent::MediaStopping {
+            generation: Some(1),
+            reason: StopReason::EndOfStream,
+        },
+    );
+    assert_eq!(screen(&p).now_playing, NowPlaying::Hidden, "ended");
 }

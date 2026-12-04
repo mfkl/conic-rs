@@ -249,9 +249,10 @@ impl Player {
             }
             Intent::PlayPause => match self.model.status {
                 Status::Playing if self.model.pausable => vec![Command::Pause],
+                Status::Paused if self.load_waits_for_surface => self.resume_in_background(),
                 Status::Paused => vec![Command::Resume],
                 Status::Ended | Status::Error => match self.model.index {
-                    Some(i) => self.load(i),
+                    Some(i) => self.load_in_background(i),
                     None => Vec::new(),
                 },
                 _ => Vec::new(),
@@ -262,11 +263,11 @@ impl Player {
                 None => Vec::new(),
             },
             Intent::Next => match self.model.index {
-                Some(i) if i + 1 < self.model.queue.len() => self.load(i + 1),
+                Some(i) if i + 1 < self.model.queue.len() => self.load_in_background(i + 1),
                 _ => Vec::new(),
             },
             Intent::Previous => match self.model.index {
-                Some(i) if i > 0 => self.load(i - 1),
+                Some(i) if i > 0 => self.load_in_background(i - 1),
                 _ => Vec::new(),
             },
             Intent::SelectAudio { id } => {
@@ -643,6 +644,38 @@ impl Player {
             item,
             generation: self.generation,
         }]
+    }
+
+    /// Turn video off if the surface is gone: the user asked for playback
+    /// with no screen to show it (a notification's buttons), so it plays on
+    /// in the background instead of waiting for the surface.
+    fn video_off_without_surface(&mut self) -> Option<Command> {
+        if self.surface != Some(false) || self.video_off {
+            return None;
+        }
+        self.video_off = true;
+        Some(Command::SetVideo { enabled: false })
+    }
+
+    /// Load as the user asked: without video if there is no surface.
+    fn load_in_background(&mut self, index: usize) -> Vec<Command> {
+        let mut commands: Vec<Command> = self.video_off_without_surface().into_iter().collect();
+        commands.extend(self.load(index));
+        commands
+    }
+
+    /// Play, from a suspended media, without video where it stopped.
+    fn resume_in_background(&mut self) -> Vec<Command> {
+        let Some(index) = self.model.index else {
+            return Vec::new();
+        };
+        let resume = self.resume.take();
+        let timepoint = self.model.timepoint;
+        let commands = self.load_in_background(index);
+        self.pending_seek_us = resume.map(|r| r.time_us).filter(|t| *t > 0);
+        // The clock shows where it goes on while the media opens.
+        self.model.timepoint = timepoint;
+        commands
     }
 
     fn advance(&mut self) -> Vec<Command> {

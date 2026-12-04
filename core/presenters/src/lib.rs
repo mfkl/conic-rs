@@ -14,6 +14,6 @@ pub mod mobile {}
 
 pub use folder::{FolderPresenter, FolderRow, FolderScreenState, Thumbnails};
 pub use player::{
-    Location, PlayPause, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState,
-    TrackOption, VideoRect, fit_video, present,
+    Location, NowPlaying, PlayPause, PlaybackStatus, PlayerIntent, PlayerPresenter,
+    PlayerScreenState, TrackOption, VideoRect, fit_video, present,
 };

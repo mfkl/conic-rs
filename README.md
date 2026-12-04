@@ -79,9 +79,11 @@ cover every platform at once.
   changes.
 - **Video stays native.** Each shell hands the core its native surface, and
   libvlc renders into it directly; frames never pass through the core or the
-  bindings. On Android, the core suspends playback when the surface goes away
-  (Home, rotation) and resumes it at the same position when the surface
-  comes back.
+  bindings. On Android, when the surface goes away (Home), playing media
+  reopens without video and plays on, and paused media suspends; either way
+  it comes back with video where it is when the surface returns. The core
+  also says when playback must keep the app running, which the Android shell
+  does with a foreground service and a media notification.
 - **Platform services as data.** When the core needs the platform, such as
   reopening a document picked in an earlier run, it returns a request; the
   shell performs it with its native API and answers with the result. The core

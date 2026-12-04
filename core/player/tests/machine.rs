@@ -805,17 +805,55 @@ fn surface_changes_while_idle_or_ended_send_nothing() {
 }
 
 #[test]
-fn the_next_item_waits_for_the_surface_while_suspended() {
+fn next_while_suspended_plays_it_without_video() {
     let mut p = playing_at_5s(2);
     intent(&mut p, Intent::PlayPause);
     event(&mut p, EngineEvent::State(EngineState::Paused));
     event(&mut p, EngineEvent::TimePaused { system_date_us: 0 });
     surface(&mut p, false);
-    assert!(intent(&mut p, Intent::Next).is_empty());
+    let cmds = intent(&mut p, Intent::Next);
+    assert_eq!(
+        cmds,
+        vec![Command::SetVideo { enabled: false }, load(&items(2)[1], 2)]
+    );
+    assert_eq!(p.model().status, Status::Opening);
+    // The surface back while it opens: it starts over with video.
     let cmds = surface(&mut p, true);
-    assert!(
-        matches!(cmds.as_slice(), [Command::Load { generation: 3, .. }]),
-        "{cmds:?}"
+    assert_eq!(
+        cmds,
+        vec![Command::SetVideo { enabled: true }, load_paused(1, 3)]
+    );
+}
+
+#[test]
+fn play_while_suspended_plays_on_without_video_where_it_stopped() {
+    let mut p = playing_at_5s(1);
+    intent(&mut p, Intent::PlayPause);
+    event(&mut p, EngineEvent::State(EngineState::Paused));
+    event(&mut p, EngineEvent::TimePaused { system_date_us: 0 });
+    assert_eq!(surface(&mut p, false), vec![Command::Suspend]);
+    let cmds = intent(&mut p, Intent::PlayPause);
+    assert_eq!(
+        cmds,
+        vec![Command::SetVideo { enabled: false }, load(&items(1)[0], 2)]
+    );
+    assert_eq!(p.model().status, Status::Opening);
+    assert_eq!(p.model().timepoint.unwrap().time_us, 5 * S);
+    // Once it plays, it seeks back to where it stopped.
+    event(&mut p, EngineEvent::State(EngineState::Playing));
+    let cmds = event(
+        &mut p,
+        EngineEvent::Capabilities {
+            seekable: true,
+            pausable: true,
+        },
+    );
+    assert_eq!(
+        cmds,
+        vec![Command::SeekTo {
+            time_us: 5 * S,
+            fast: false
+        }]
     );
 }
 

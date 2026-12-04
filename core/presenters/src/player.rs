@@ -30,6 +30,21 @@ pub struct PlayerScreenState {
     /// The video's display size; place it with [`fit_video`].
     pub video_size: Option<VideoSize>,
     pub error_text: Option<String>,
+    pub now_playing: NowPlaying,
+}
+
+/// Whether playback shows in the system's media controls (Android's media
+/// notification, iOS Now Playing, Windows' media overlay), and whether the
+/// app must keep running for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NowPlaying {
+    /// Nothing to control: no media, or it ended or failed.
+    Hidden,
+    /// Opening or playing: the app keeps running, in the background too
+    /// (Android: a foreground service, whose notification cannot be swiped).
+    Playing,
+    /// Paused: the controls stay, to play on, but the app may stop.
+    Paused,
 }
 
 /// A rectangle in the shell's units (pixels or points).
@@ -233,6 +248,11 @@ pub fn present(model: &PlayerModel) -> PlayerScreenState {
         error_text: model.error.as_ref().map(|e| match e {
             PlayerError::Playback { title } => format::cannot_play(title),
         }),
+        now_playing: match model.status {
+            Status::Opening | Status::Playing => NowPlaying::Playing,
+            Status::Paused => NowPlaying::Paused,
+            Status::Idle | Status::Ended | Status::Error => NowPlaying::Hidden,
+        },
     }
 }
 
