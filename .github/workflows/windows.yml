@@ -1,0 +1,67 @@
+# Builds the Windows shell, and keeps it able to start on Windows 7:
+# the x86_64-win7-windows-msvc build (a Tier 3 target: pinned nightly,
+# std built from source) must import nothing Windows 7 lacks
+# (shells/windows/check_win7_imports.py). Running it on Windows 7 itself is
+# still a manual test on a VM.
+
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CONIC_LIBVLC_CACHE: ${{ github.workspace }}/.libvlc-cache
+  # The nightly the win7 build uses. Move it on purpose, not by accident.
+  WIN7_NIGHTLY: nightly-2026-12-02
+
+jobs:
+  shell:
+    name: Windows shell (win64, win7)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: shells/windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-win64-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        working-directory: .
+        run: python engine/fetch.py win64
+      - name: Install the Rust toolchains
+        run: |
+          rustup toolchain install
+          rustup toolchain install $env:WIN7_NIGHTLY --profile minimal --component rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: shells/windows
+      - name: Clippy
+        run: cargo clippy --locked --release -- -D warnings
+      - name: Build (Windows 10 and later)
+        run: cargo build --locked --release
+      - name: Build (Windows 7)
+        run: >
+          cargo +${{ env.WIN7_NIGHTLY }} build --locked --release
+          -Zbuild-std=std,panic_abort --target x86_64-win7-windows-msvc
+      - name: Check the Windows 7 build's imports
+        run: python check_win7_imports.py target/x86_64-win7-windows-msvc/release/conic.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conic-windows
+          path: |
+            shells/windows/target/release/conic.exe
+            shells/windows/target/x86_64-win7-windows-msvc/release/conic.exe
+          if-no-files-found: error

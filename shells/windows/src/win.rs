@@ -9,6 +9,24 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
 use windows::core::{PCSTR, s, w};
 
+// The windows crate links CoTaskMemFree from combase.dll, which Windows 7
+// does not have; ole32.dll exports it on every version.
+#[link(name = "ole32")]
+unsafe extern "system" {
+    #[link_name = "CoTaskMemFree"]
+    fn co_task_mem_free(pv: *const std::ffi::c_void);
+}
+
+/// Free memory COM handed over, such as a file dialog's path.
+///
+/// # Safety
+/// `pv` is null or was allocated by the COM task allocator, and is not used
+/// after.
+pub unsafe fn free_co_task_mem(pv: *const std::ffi::c_void) {
+    // SAFETY: per the contract.
+    unsafe { co_task_mem_free(pv) }
+}
+
 fn user32(name: PCSTR) -> Option<usize> {
     // SAFETY: user32 is always loaded in a GUI process; the name is a valid
     // C string.

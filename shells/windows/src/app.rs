@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     PtInRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, VARIABLE_PITCH,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP, LVN_ITEMACTIVATE, LVN_KEYDOWN, NMHDR, NMITEMACTIVATE,
@@ -1320,7 +1320,7 @@ unsafe fn pick_folder(owner: HWND) -> Result<Option<PathBuf>> {
         }
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = name.to_string().ok().map(PathBuf::from);
-        CoTaskMemFree(Some(name.0 as _));
+        win::free_co_task_mem(name.0 as _);
         Ok(path)
     }
 }
@@ -1359,7 +1359,7 @@ unsafe fn pick_files(owner: HWND) -> Result<Vec<PathBuf>> {
             if let Ok(s) = name.to_string() {
                 paths.push(PathBuf::from(s));
             }
-            CoTaskMemFree(Some(name.0 as _));
+            win::free_co_task_mem(name.0 as _);
         }
         Ok(paths)
     }

@@ -23,6 +23,22 @@ console for logs; the release build is a GUI app.
 
 `--no-audio` is passed to libvlc as is.
 
+## Windows 7 build
+
+Windows 7 needs the `x86_64-win7-windows-msvc` target, a Tier 3 target with
+no prebuilt std: a nightly toolchain builds it from source. CI pins the
+nightly (`WIN7_NIGHTLY` in `.github/workflows/windows.yml`).
+
+    rustup toolchain install nightly-2026-12-02 --component rust-src
+    cargo +nightly-2026-12-02 build --release -Zbuild-std=std,panic_abort --target x86_64-win7-windows-msvc
+    python check_win7_imports.py target/x86_64-win7-windows-msvc/release/conic.exe
+
+`check_win7_imports.py` reads the exe's import table and fails on a DLL
+Windows 7 does not ship (`combase.dll`, API sets) or a Windows 8+ function;
+CI runs it on every push. Newer APIs are loaded with `GetProcAddress`
+(`src/win.rs`). The C runtime is linked statically (`.cargo/config.toml`),
+so no Visual C++ redistributable is needed.
+
 ## Smoke test
 
     cargo run -- --smoke --no-audio <clip>
@@ -84,6 +100,7 @@ displayed second changes.
 - No UI Automation for the drawn bar yet (screen readers see an empty popup).
 - Icons are simple shapes, not conic's path icons.
 - No volume control.
-- Not yet run on Windows 7.
+- Not yet run on Windows 7 itself: CI checks the win7 build's imports, and
+  it plays on Windows 10.
 - The folder list shows one folder, without its subfolders, and does not
   follow the item playing when you come back to it.
