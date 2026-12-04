@@ -869,3 +869,43 @@ fn the_video_size_follows_the_engine_and_clears_on_load() {
     intent(&mut p, Intent::Next);
     assert_eq!(p.model().video_size, None);
 }
+
+#[test]
+fn volume_changes_within_its_range_and_unmutes() {
+    let mut p = Player::new();
+    assert_eq!((p.model().volume, p.model().muted), (100, false));
+    assert_eq!(
+        intent(&mut p, Intent::ToggleMute),
+        vec![Command::SetMute { muted: true }]
+    );
+    assert_eq!(
+        intent(&mut p, Intent::ChangeVolume { delta: 30 }),
+        vec![
+            Command::SetVolume {
+                percent: player::MAX_VOLUME
+            },
+            Command::SetMute { muted: false }
+        ],
+        "capped, and a volume change unmutes"
+    );
+    assert_eq!(
+        intent(&mut p, Intent::ChangeVolume { delta: -500 }),
+        vec![Command::SetVolume { percent: 0 }]
+    );
+    assert_eq!(
+        intent(&mut p, Intent::SetVolume { percent: 400 }),
+        vec![Command::SetVolume {
+            percent: player::MAX_VOLUME
+        }]
+    );
+}
+
+#[test]
+fn volume_follows_libvlc_whatever_changed_it() {
+    let mut p = Player::new();
+    event(&mut p, EngineEvent::Volume { percent: 37 });
+    event(&mut p, EngineEvent::Muted(true));
+    assert_eq!((p.model().volume, p.model().muted), (37, true));
+    event(&mut p, EngineEvent::Volume { percent: 200 });
+    assert_eq!(p.model().volume, player::MAX_VOLUME);
+}

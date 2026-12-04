@@ -140,6 +140,8 @@ impl VlcEngine {
         shared.player_cbs.on_length_changed = Some(on_length_changed);
         shared.player_cbs.on_track_list_changed = Some(on_track_list_changed);
         shared.player_cbs.on_track_selection_changed = Some(on_track_selection_changed);
+        shared.player_cbs.on_audio_volume_changed = Some(on_audio_volume_changed);
+        shared.player_cbs.on_audio_mute_changed = Some(on_audio_mute_changed);
         shared.watch_cbs.version = 0;
         shared.watch_cbs.on_update = Some(on_time_update);
         shared.watch_cbs.on_paused = Some(on_time_paused);
@@ -343,6 +345,12 @@ impl Engine for VlcEngine {
             }
             Command::Suspend => self.suspend(),
             Command::SetVideo { enabled } => self.video_enabled = enabled,
+            Command::SetVolume { percent } => unsafe {
+                sys::libvlc_audio_set_volume(self.player, percent as i32);
+            },
+            Command::SetMute { muted } => unsafe {
+                sys::libvlc_audio_set_mute(self.player, muted as i32);
+            },
         }
     }
 }
@@ -528,6 +536,21 @@ unsafe extern "C" fn on_track_selection_changed(
     unsafe { shared(opaque) }
         .sink
         .send(EngineEvent::TracksDirty);
+}
+
+unsafe extern "C" fn on_audio_volume_changed(opaque: *mut c_void, volume: f32) {
+    // SAFETY: libvlc passes back our opaque pointer.
+    unsafe { shared(opaque) }.sink.send(EngineEvent::Volume {
+        // libvlc's range is 0 to 2.0, 1.0 being nominal.
+        percent: (volume.max(0.0) * 100.0).round() as u32,
+    });
+}
+
+unsafe extern "C" fn on_audio_mute_changed(opaque: *mut c_void, muted: bool) {
+    // SAFETY: libvlc passes back our opaque pointer.
+    unsafe { shared(opaque) }
+        .sink
+        .send(EngineEvent::Muted(muted));
 }
 
 unsafe extern "C" fn on_time_update(

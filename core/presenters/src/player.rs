@@ -8,7 +8,7 @@ use player::{
     Track, VideoSize,
 };
 
-use crate::format;
+use crate::{format, labels};
 
 /// What a player screen shows. Shells render it as is.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +31,30 @@ pub struct PlayerScreenState {
     pub video_size: Option<VideoSize>,
     pub error_text: Option<String>,
     pub now_playing: NowPlaying,
+    pub volume: VolumeState,
+}
+
+/// The mute button and volume slider.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VolumeState {
+    /// In percent of nominal, 0 to [`player::MAX_VOLUME`].
+    pub percent: u32,
+    /// The slider's fill, 0 to 1 (of the maximum volume).
+    pub level: f32,
+    pub muted: bool,
+    pub icon: VolumeIcon,
+    /// The mute button's label: what pressing it does.
+    pub mute_label: String,
+    /// The slider's value as read out, "Volume 80%".
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeIcon {
+    Muted,
+    Low,
+    Medium,
+    High,
 }
 
 /// Whether playback shows in the system's media controls (Android's media
@@ -143,6 +167,10 @@ pub enum PlayerIntent {
     SeekBy {
         delta_us: i64,
     },
+    /// The skip buttons and keys: [`SKIP_US`] back or forward.
+    Skip {
+        forward: bool,
+    },
     Next,
     Previous,
     SelectAudio {
@@ -151,6 +179,15 @@ pub enum PlayerIntent {
     SelectSubtitle {
         id: Option<String>,
     },
+    /// In percent of nominal, 0 to [`player::MAX_VOLUME`]; unmutes.
+    SetVolume {
+        percent: u32,
+    },
+    /// The volume keys: up or down one step.
+    ChangeVolume {
+        up: bool,
+    },
+    ToggleMute,
     /// The video surface appeared or went away (mobile shells).
     VideoSurface {
         attached: bool,
@@ -180,14 +217,30 @@ impl From<PlayerIntent> for Intent {
             PlayerIntent::PlayPause => Intent::PlayPause,
             PlayerIntent::SeekTo { time_us } => Intent::SeekTo { time_us },
             PlayerIntent::SeekBy { delta_us } => Intent::SeekBy { delta_us },
+            PlayerIntent::Skip { forward } => Intent::SeekBy {
+                delta_us: if forward { SKIP_US } else { -SKIP_US },
+            },
             PlayerIntent::Next => Intent::Next,
             PlayerIntent::Previous => Intent::Previous,
             PlayerIntent::SelectAudio { id } => Intent::SelectAudio { id },
             PlayerIntent::SelectSubtitle { id } => Intent::SelectSubtitle { id },
+            PlayerIntent::SetVolume { percent } => Intent::SetVolume { percent },
+            PlayerIntent::ChangeVolume { up } => Intent::ChangeVolume {
+                delta: if up {
+                    player::VOLUME_STEP
+                } else {
+                    -player::VOLUME_STEP
+                },
+            },
+            PlayerIntent::ToggleMute => Intent::ToggleMute,
             PlayerIntent::VideoSurface { attached } => Intent::VideoSurface { attached },
         }
     }
 }
+
+/// How far the skip buttons and keys seek (the "10" on their icon,
+/// [`crate::labels::SKIP_SECONDS`]).
+pub const SKIP_US: i64 = 10_000_000;
 
 /// Build the screen state for a player model.
 pub fn present(model: &PlayerModel) -> PlayerScreenState {
@@ -248,11 +301,35 @@ pub fn present(model: &PlayerModel) -> PlayerScreenState {
         error_text: model.error.as_ref().map(|e| match e {
             PlayerError::Playback { title } => format::cannot_play(title),
         }),
+        volume: volume(model),
         now_playing: match model.status {
             Status::Opening | Status::Playing => NowPlaying::Playing,
             Status::Paused => NowPlaying::Paused,
             Status::Idle | Status::Ended | Status::Error => NowPlaying::Hidden,
         },
+    }
+}
+
+fn volume(model: &PlayerModel) -> VolumeState {
+    let percent = model.volume;
+    VolumeState {
+        percent,
+        level: percent as f32 / player::MAX_VOLUME as f32,
+        muted: model.muted,
+        icon: match percent {
+            _ if model.muted => VolumeIcon::Muted,
+            0 => VolumeIcon::Muted,
+            1..=33 => VolumeIcon::Low,
+            34..=66 => VolumeIcon::Medium,
+            _ => VolumeIcon::High,
+        },
+        mute_label: if model.muted {
+            labels::UNMUTE
+        } else {
+            labels::MUTE
+        }
+        .to_owned(),
+        label: labels::volume(percent),
     }
 }
 

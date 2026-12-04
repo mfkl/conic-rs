@@ -5,8 +5,8 @@
 
 use player::Timepoint;
 use presenters::PlayerScreenState;
-use presenters::desktop::labels;
 use presenters::format::format_time;
+use presenters::labels;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush,

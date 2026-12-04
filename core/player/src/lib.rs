@@ -25,7 +25,7 @@ pub mod vlc;
 
 pub use clock::{Clock, FakeClock};
 pub use engine::{Command, Engine, EngineError, EngineEvent, EngineState, StopReason};
-pub use machine::{Intent, Msg, Player, PlayerError, PlayerModel, Status};
+pub use machine::{Intent, MAX_VOLUME, Msg, Player, PlayerError, PlayerModel, Status, VOLUME_STEP};
 pub use media::MediaItem;
 pub use timepoint::Timepoint;
 pub use track::{Track, TrackKind, VideoSize};

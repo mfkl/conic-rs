@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use player::Clock;
 use player::thumbnails::Thumbnailer;
 use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
-use presenters::desktop::{ChromeInput, ChromeVisibility, Navigator, Screen, labels};
+use presenters::desktop::{
+    Key, KeyAction, KeyContext, Modifiers, Navigator, Screen, key_action, labels,
+};
+use presenters::{ChromeInput, ChromeVisibility};
 use presenters::{
     FolderPresenter, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
 };
@@ -36,7 +39,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -69,7 +72,6 @@ const ID_BACK: usize = 103;
 const THUMBNAIL_SIZE: (u32, u32) = (256, 144);
 const ID_AUDIO: usize = 1000;
 const ID_SUBTITLE: usize = 2000;
-const SKIP_US: i64 = 10_000_000;
 const SMOKE_STEP_US: i64 = 20_000_000;
 
 thread_local! {
@@ -752,22 +754,43 @@ impl App {
         }
     }
 
+    /// A key pressed in the main window or the list. Returns whether the
+    /// core's key table took it.
     fn on_key(&self, vk: u16) -> bool {
         let now = now_us();
         self.chrome.borrow_mut().activity(now);
-        if self.on_global_key(vk) {
-            return true;
-        }
-        match vk {
-            v if v == VK_SPACE.0 => self.send(PlayerIntent::PlayPause),
-            v if v == VK_LEFT.0 => self.send(PlayerIntent::SeekBy { delta_us: -SKIP_US }),
-            v if v == VK_RIGHT.0 => self.send(PlayerIntent::SeekBy { delta_us: SKIP_US }),
-            v if v == u16::from(b'N') => self.send(PlayerIntent::Next),
-            v if v == u16::from(b'P') => self.send(PlayerIntent::Previous),
-            v if v == u16::from(b'F') => self.toggle_full_screen(),
-            v if v == VK_ESCAPE.0 && self.full_screen.get() => self.toggle_full_screen(),
-            v if v == VK_ESCAPE.0 || v == VK_BACK.0 => self.back(),
+        let key = match vk {
+            v if v == VK_SPACE.0 => Key::Space,
+            v if v == VK_LEFT.0 => Key::Left,
+            v if v == VK_RIGHT.0 => Key::Right,
+            v if v == VK_UP.0 => Key::Up,
+            v if v == VK_DOWN.0 => Key::Down,
+            v if v == VK_ESCAPE.0 => Key::Escape,
+            v if v == VK_BACK.0 => Key::Backspace,
+            v if (u16::from(b'A')..=u16::from(b'Z')).contains(&v) => Key::Letter(v as u8 as char),
             _ => return false,
+        };
+        // SAFETY: no preconditions.
+        let mods = unsafe {
+            Modifiers {
+                ctrl: GetKeyState(VK_CONTROL.0 as i32) < 0,
+                shift: GetKeyState(VK_SHIFT.0 as i32) < 0,
+                alt: GetKeyState(VK_MENU.0 as i32) < 0,
+            }
+        };
+        let ctx = KeyContext {
+            screen: self.nav.borrow().screen(),
+            full_screen: self.full_screen.get(),
+        };
+        let Some(action) = key_action(key, mods, ctx) else {
+            return false;
+        };
+        match action {
+            KeyAction::Player(intent) => self.send(intent),
+            KeyAction::ToggleFullScreen | KeyAction::ExitFullScreen => self.toggle_full_screen(),
+            KeyAction::Back => self.back(),
+            KeyAction::OpenFiles => self.open_dialog(),
+            KeyAction::OpenFolder => self.open_folder_dialog(),
         }
         self.update_chrome(now);
         true
@@ -779,10 +802,8 @@ impl App {
             return;
         };
         match part {
-            Part::Back if state.can_seek => self.send(PlayerIntent::SeekBy { delta_us: -SKIP_US }),
-            Part::Forward if state.can_seek => {
-                self.send(PlayerIntent::SeekBy { delta_us: SKIP_US })
-            }
+            Part::Back if state.can_seek => self.send(PlayerIntent::Skip { forward: false }),
+            Part::Forward if state.can_seek => self.send(PlayerIntent::Skip { forward: true }),
             Part::Previous if state.can_previous => self.send(PlayerIntent::Previous),
             Part::Next if state.can_next => self.send(PlayerIntent::Next),
             Part::PlayPause if state.play_pause.enabled => self.send(PlayerIntent::PlayPause),
@@ -975,8 +996,8 @@ impl App {
             }
             if on_player {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                add_tracks(menu, labels::AUDIO, &audio, ID_AUDIO);
-                add_tracks(menu, labels::SUBTITLES, &subtitles, ID_SUBTITLE);
+                add_tracks(menu, presenters::labels::AUDIO, &audio, ID_AUDIO);
+                add_tracks(menu, presenters::labels::SUBTITLES, &subtitles, ID_SUBTITLE);
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let fs = if self.full_screen.get() {
                     labels::EXIT_FULL_SCREEN
@@ -1118,23 +1139,6 @@ impl App {
         }
     }
 
-    /// Keys that work on every screen. Returns whether `vk` was one.
-    fn on_global_key(&self, vk: u16) -> bool {
-        // SAFETY: no preconditions.
-        let (ctrl, shift) = unsafe {
-            (
-                GetKeyState(VK_CONTROL.0 as i32) < 0,
-                GetKeyState(VK_SHIFT.0 as i32) < 0,
-            )
-        };
-        match vk {
-            v if v == u16::from(b'O') && ctrl && shift => self.open_folder_dialog(),
-            v if v == u16::from(b'O') && ctrl => self.open_dialog(),
-            _ => return false,
-        }
-        true
-    }
-
     fn on_thumbnails(&self) {
         let ready = std::mem::take(&mut *self.thumbnails.lock().unwrap());
         let changed: Vec<(usize, PathBuf)> = {
@@ -1198,7 +1202,7 @@ impl App {
             LVN_KEYDOWN => {
                 // SAFETY: see above.
                 let key = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) };
-                self.on_global_key(key.wVKey);
+                self.on_key(key.wVKey);
             }
             _ => return None,
         }

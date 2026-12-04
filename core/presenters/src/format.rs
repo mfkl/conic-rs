@@ -61,10 +61,6 @@ fn language_name(code: &str) -> Option<&'static str> {
 pub const PLAY: &str = "Play";
 pub const PAUSE: &str = "Pause";
 pub const SUBTITLES_OFF: &str = "Off";
-pub const PREVIOUS: &str = "Previous";
-pub const NEXT: &str = "Next";
-/// The name of the system's notification channel (Android) for playback.
-pub const PLAYBACK: &str = "Playback";
 
 pub fn cannot_play(title: &str) -> String {
     format!("Cannot play {title}")

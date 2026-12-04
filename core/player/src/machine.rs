@@ -38,6 +38,16 @@ pub enum Intent {
     VideoSurface {
         attached: bool,
     },
+    /// Set the volume, in percent of nominal (0 to [`MAX_VOLUME`]). A change
+    /// of volume unmutes.
+    SetVolume {
+        percent: u32,
+    },
+    /// Raise or lower the volume by `delta` percent, within its range.
+    ChangeVolume {
+        delta: i32,
+    },
+    ToggleMute,
     /// Bring back a session saved in an earlier run, paused where it was.
     /// Ignored once something was opened. Documents are opened again through
     /// the shell first ([`Effect::OpenDocument`]); the session is restored
@@ -74,6 +84,11 @@ pub enum PlayerError {
     Playback { title: String },
 }
 
+/// The loudest volume a shell offers, in percent: VLC's default maximum.
+pub const MAX_VOLUME: u32 = 125;
+/// One step of the volume keys, in percent.
+pub const VOLUME_STEP: i32 = 5;
+
 /// Everything presenters need to build a screen state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerModel {
@@ -87,6 +102,10 @@ pub struct PlayerModel {
     pub subtitle_tracks: Vec<Track>,
     pub video_size: Option<VideoSize>,
     pub error: Option<PlayerError>,
+    /// In percent of nominal, 0 to [`MAX_VOLUME`]. The player's, kept
+    /// across media.
+    pub volume: u32,
+    pub muted: bool,
 }
 
 impl PlayerModel {
@@ -102,6 +121,8 @@ impl PlayerModel {
             subtitle_tracks: Vec::new(),
             video_size: None,
             error: None,
+            volume: 100,
+            muted: false,
         }
     }
 
@@ -270,6 +291,17 @@ impl Player {
                 Some(i) if i > 0 => self.load_in_background(i - 1),
                 _ => Vec::new(),
             },
+            Intent::SetVolume { percent } => self.set_volume(percent),
+            Intent::ChangeVolume { delta } => {
+                let percent = (self.model.volume as i64 + delta as i64).clamp(0, MAX_VOLUME as i64);
+                self.set_volume(percent as u32)
+            }
+            Intent::ToggleMute => {
+                self.model.muted = !self.model.muted;
+                vec![Command::SetMute {
+                    muted: self.model.muted,
+                }]
+            }
             Intent::SelectAudio { id } => {
                 if self.model.audio_tracks.iter().any(|t| t.id == id) {
                     vec![Command::SelectTrack {
@@ -556,6 +588,9 @@ impl Player {
             EngineEvent::Tracks { .. } => {}
             EngineEvent::VideoSize(size) if active => m.video_size = size,
             EngineEvent::VideoSize(_) => {}
+            // libvlc's, whatever changed it (also the system's mixer).
+            EngineEvent::Volume { percent } => m.volume = percent.min(MAX_VOLUME),
+            EngineEvent::Muted(muted) => m.muted = muted,
         }
         Vec::new()
     }
@@ -644,6 +679,17 @@ impl Player {
             item,
             generation: self.generation,
         }]
+    }
+
+    fn set_volume(&mut self, percent: u32) -> Vec<Command> {
+        let m = &mut self.model;
+        m.volume = percent.min(MAX_VOLUME);
+        let mut commands = vec![Command::SetVolume { percent: m.volume }];
+        if m.muted {
+            m.muted = false;
+            commands.push(Command::SetMute { muted: false });
+        }
+        commands
     }
 
     /// Turn video off if the surface is gone: the user asked for playback

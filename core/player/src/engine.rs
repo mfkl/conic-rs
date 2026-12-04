@@ -44,6 +44,13 @@ pub enum Command {
     SetVideo {
         enabled: bool,
     },
+    /// In percent of nominal (100 is 0 dB).
+    SetVolume {
+        percent: u32,
+    },
+    SetMute {
+        muted: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +103,11 @@ pub enum EngineEvent {
     },
     /// The selected video track's display size, if any.
     VideoSize(Option<VideoSize>),
+    /// The volume changed, in percent of nominal.
+    Volume {
+        percent: u32,
+    },
+    Muted(bool),
 }
 
 /// Runs [`Command`]s. Events go back through the sink it was created with.

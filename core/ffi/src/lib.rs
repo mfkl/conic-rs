@@ -6,7 +6,7 @@
 //! `Surface` to [`android`]'s one JNI entry point, then tells the session
 //! with [`PlayerSession::surface_attached`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use player::resume::FileStore;
 use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
@@ -56,23 +56,130 @@ pub enum NowPlaying {
     Paused,
 }
 
-/// Fixed labels a shell shows, beside the screen's own.
+/// The player controls' names (`presenters::labels`), beside the screen's
+/// own changing labels.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PlayerLabels {
+    pub back: String,
+    pub back_10: String,
+    pub forward_10: String,
     pub previous: String,
     pub next: String,
+    pub seek: String,
+    pub skip_seconds: String,
+    pub tracks: String,
+    pub audio: String,
+    pub subtitles: String,
+    pub full_screen: String,
+    pub exit_full_screen: String,
+    pub more: String,
+    pub open: String,
     /// The notification channel's name.
     pub playback: String,
 }
 
 #[uniffi::export]
 pub fn player_labels() -> PlayerLabels {
-    use presenters::format;
+    use presenters::labels as l;
     PlayerLabels {
-        previous: format::PREVIOUS.to_owned(),
-        next: format::NEXT.to_owned(),
-        playback: format::PLAYBACK.to_owned(),
+        back: l::BACK.to_owned(),
+        back_10: l::BACK_10.to_owned(),
+        forward_10: l::FORWARD_10.to_owned(),
+        previous: l::PREVIOUS.to_owned(),
+        next: l::NEXT.to_owned(),
+        seek: l::SEEK.to_owned(),
+        skip_seconds: l::SKIP_SECONDS.to_owned(),
+        tracks: l::TRACKS.to_owned(),
+        audio: l::AUDIO.to_owned(),
+        subtitles: l::SUBTITLES.to_owned(),
+        full_screen: l::FULL_SCREEN.to_owned(),
+        exit_full_screen: l::EXIT_FULL_SCREEN.to_owned(),
+        more: l::MORE.to_owned(),
+        open: l::OPEN.to_owned(),
+        playback: l::PLAYBACK.to_owned(),
     }
+}
+
+/// When the controls over the video show (`presenters::ChromeVisibility`).
+/// Report activity, and ask `update` on a timer and after each screen.
+#[derive(uniffi::Object)]
+pub struct Chrome(Mutex<presenters::ChromeVisibility>);
+
+impl Default for Chrome {
+    fn default() -> Self {
+        Chrome(Mutex::new(presenters::ChromeVisibility::new()))
+    }
+}
+
+#[uniffi::export]
+impl Chrome {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// A touch, pointer move or key press, at `now_us` ([`clock_now_us`]).
+    pub fn activity(&self, now_us: i64) {
+        self.lock().activity(now_us);
+    }
+
+    /// A tap on the video.
+    pub fn toggle(&self, now_us: i64) {
+        self.lock().toggle(now_us);
+    }
+
+    /// Whether the controls show at `now_us`. `interacting`: a seek drag or
+    /// an open menu.
+    pub fn update(
+        &self,
+        now_us: i64,
+        status: PlaybackStatus,
+        pointer_over_chrome: bool,
+        interacting: bool,
+    ) -> bool {
+        use presenters::PlaybackStatus as P;
+        let status = match status {
+            PlaybackStatus::Idle => P::Idle,
+            PlaybackStatus::Loading => P::Loading,
+            PlaybackStatus::Playing => P::Playing,
+            PlaybackStatus::Paused => P::Paused,
+            PlaybackStatus::Ended => P::Ended,
+            PlaybackStatus::Error => P::Error,
+        };
+        self.lock().update(
+            now_us,
+            presenters::ChromeInput {
+                status,
+                pointer_over_chrome,
+                interacting,
+            },
+        )
+    }
+}
+
+impl Chrome {
+    fn lock(&self) -> std::sync::MutexGuard<'_, presenters::ChromeVisibility> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// See `presenters::VolumeState`.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct Volume {
+    pub percent: u32,
+    pub level: f32,
+    pub muted: bool,
+    pub icon: VolumeIcon,
+    pub mute_label: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum VolumeIcon {
+    Muted,
+    Low,
+    Medium,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
@@ -125,6 +232,7 @@ pub struct PlayerScreen {
     pub video_size: Option<VideoSize>,
     pub error_text: Option<String>,
     pub now_playing: NowPlaying,
+    pub volume: Volume,
 }
 
 impl From<PlayerScreenState> for PlayerScreen {
@@ -165,6 +273,19 @@ impl From<PlayerScreenState> for PlayerScreen {
                 height: v.height,
             }),
             error_text: s.error_text,
+            volume: Volume {
+                percent: s.volume.percent,
+                level: s.volume.level,
+                muted: s.volume.muted,
+                icon: match s.volume.icon {
+                    presenters::VolumeIcon::Muted => VolumeIcon::Muted,
+                    presenters::VolumeIcon::Low => VolumeIcon::Low,
+                    presenters::VolumeIcon::Medium => VolumeIcon::Medium,
+                    presenters::VolumeIcon::High => VolumeIcon::High,
+                },
+                mute_label: s.volume.mute_label,
+                label: s.volume.label,
+            },
             now_playing: match s.now_playing {
                 presenters::NowPlaying::Hidden => NowPlaying::Hidden,
                 presenters::NowPlaying::Playing => NowPlaying::Playing,
@@ -366,6 +487,25 @@ impl PlayerSession {
 
     pub fn select_subtitle(&self, id: Option<String>) {
         self.send(PlayerIntent::SelectSubtitle { id });
+    }
+
+    /// The skip buttons: 10 s back or forward.
+    pub fn skip(&self, forward: bool) {
+        self.send(PlayerIntent::Skip { forward });
+    }
+
+    /// In percent of nominal; unmutes.
+    pub fn set_volume(&self, percent: u32) {
+        self.send(PlayerIntent::SetVolume { percent });
+    }
+
+    /// The volume keys: one step up or down.
+    pub fn change_volume(&self, up: bool) {
+        self.send(PlayerIntent::ChangeVolume { up });
+    }
+
+    pub fn toggle_mute(&self) {
+        self.send(PlayerIntent::ToggleMute);
     }
 
     /// Call after handing the new `Surface` to the JNI `attach` entry point.

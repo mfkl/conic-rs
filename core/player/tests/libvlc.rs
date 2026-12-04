@@ -292,3 +292,29 @@ fn video_swaps_out_and_back_in_where_playback_is() {
         "paused at {time} us, was {at} us"
     );
 }
+
+#[test]
+fn volume_and_mute_come_back_from_libvlc() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("tracks.mkv")],
+        start: 0,
+    });
+    wait_for(&rx, Duration::from_secs(10), "it plays", |m| {
+        m.status == Status::Playing
+    });
+    player.send(Intent::SetVolume { percent: 40 });
+    player.send(Intent::ToggleMute);
+    // The model takes the values at once; then libvlc's events must agree.
+    let m = wait_for(&rx, Duration::from_secs(5), "muted at 40", |m| {
+        m.volume == 40 && m.muted
+    });
+    let later = collect(&rx, Duration::from_millis(500));
+    for (m, _) in later.iter().map(|(m, t)| (m, t)).chain([(&m, &0)]) {
+        assert_eq!(
+            (m.volume, m.muted),
+            (40, true),
+            "libvlc echoed something else"
+        );
+    }
+}

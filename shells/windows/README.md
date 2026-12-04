@@ -57,15 +57,20 @@ clip of 10 s or more.
 | Esc, Backspace | Back from the player to the folder (pauses) |
 | Space | Play / pause |
 | Left / Right | Back / forward 10 s |
+| Up / Down | Volume up / down |
+| M | Mute |
 | P / N | Previous / next in the queue |
 | F, double-click | Full screen |
 | Esc | Leave full screen (before going back) |
 | Right-click | Menu: open file or folder, back, audio track, subtitle track, full screen |
 | Seek bar | Click or drag |
 
+The keys are the core's (`core/presenters/src/desktop/keys.rs`): the shell
+only turns key codes into its `Key`.
+
 The control bar hides after 3 s without mouse activity while playing, and
 stays while paused, stopped, or while the pointer is over it. The rule lives
-in `core/presenters/src/desktop/chrome.rs`, with its tests.
+in `core/presenters/src/chrome.rs`, with its tests.
 
 ## How it is put together
 

@@ -1,5 +1,6 @@
-//! User-visible strings of the desktop player window. English only for the
-//! slice, like [`crate::format`].
+//! User-visible strings of the desktop player window: its menus (with
+//! their shortcuts) and dialogs. The controls' names are in
+//! [`crate::labels`]. English only for the slice, like [`crate::format`].
 
 use crate::PlayerScreenState;
 
@@ -8,17 +9,8 @@ pub const OPEN_HINT: &str = "Drop files or a folder here, or press Ctrl+O to ope
 pub const OPEN_FILES: &str = "Open file\u{2026}\tCtrl+O";
 pub const OPEN_FOLDER: &str = "Open folder\u{2026}\tCtrl+Shift+O";
 pub const BACK_TO_FOLDER: &str = "Back to folder\tEsc";
-pub const AUDIO: &str = "Audio";
-pub const SUBTITLES: &str = "Subtitles";
 pub const FULL_SCREEN: &str = "Full screen\tF";
 pub const EXIT_FULL_SCREEN: &str = "Exit full screen\tEsc";
-pub const BACK_10: &str = "Back 10 seconds";
-pub const FORWARD_10: &str = "Forward 10 seconds";
-pub const PREVIOUS: &str = "Previous";
-pub const NEXT: &str = "Next";
-pub const SEEK: &str = "Seek";
-/// The number inside the skip buttons' circular arrow.
-pub const SKIP_SECONDS: &str = "10";
 pub const MEDIA_FILES: &str = "Media files";
 pub const ALL_FILES: &str = "All files";
 /// The file types the open dialog lists first.

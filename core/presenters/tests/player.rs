@@ -11,7 +11,7 @@ use player::{
 use presenters::format::{format_length, format_queue_position, format_time, track_label};
 use presenters::{
     NowPlaying, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
-    present,
+    VolumeIcon, present,
 };
 
 const S: i64 = 1_000_000;
@@ -330,4 +330,50 @@ fn now_playing_keeps_the_app_running_only_while_it_plays() {
         },
     );
     assert_eq!(screen(&p).now_playing, NowPlaying::Hidden, "ended");
+}
+
+#[test]
+fn the_volume_control_says_what_it_does() {
+    let mut p = Player::new();
+    let v = screen(&p).volume;
+    assert_eq!(
+        (
+            v.percent,
+            v.muted,
+            v.icon,
+            v.mute_label.as_str(),
+            v.label.as_str()
+        ),
+        (100, false, VolumeIcon::High, "Mute", "Volume 100%")
+    );
+    assert_eq!(v.level, 100.0 / player::MAX_VOLUME as f32);
+    p.update(Msg::Intent(Intent::SetVolume { percent: 20 }), 0);
+    assert_eq!(screen(&p).volume.icon, VolumeIcon::Low);
+    p.update(Msg::Intent(Intent::SetVolume { percent: 50 }), 0);
+    assert_eq!(screen(&p).volume.icon, VolumeIcon::Medium);
+    p.update(Msg::Intent(Intent::ToggleMute), 0);
+    let v = screen(&p).volume;
+    assert_eq!(
+        (v.icon, v.mute_label.as_str(), v.label.as_str()),
+        (VolumeIcon::Muted, "Unmute", "Volume 50%"),
+        "muted keeps the level it comes back to"
+    );
+    p.update(Msg::Intent(Intent::SetVolume { percent: 0 }), 0);
+    assert_eq!(screen(&p).volume.icon, VolumeIcon::Muted, "silent");
+}
+
+#[test]
+fn the_volume_keys_step_through_the_range() {
+    let up: Intent = PlayerIntent::ChangeVolume { up: true }.into();
+    let down: Intent = PlayerIntent::ChangeVolume { up: false }.into();
+    let mut p = Player::new();
+    for _ in 0..10 {
+        p.update(Msg::Intent(up.clone()), 0);
+    }
+    assert_eq!(screen(&p).volume.percent, player::MAX_VOLUME);
+    p.update(Msg::Intent(down), 0);
+    assert_eq!(
+        screen(&p).volume.percent,
+        player::MAX_VOLUME - player::VOLUME_STEP as u32
+    );
 }
