@@ -34,7 +34,14 @@ unsafe extern "C" {
     fn android_set_abort_message(msg: *const c_char);
 }
 
+const ANDROID_LOG_WARN: c_int = 5;
 const ANDROID_LOG_FATAL: c_int = 7;
+
+fn log_warn(text: &str) {
+    let (tag, text) = (c_string("conic"), c_string(text));
+    // SAFETY: valid NUL-terminated strings, alive for the call.
+    unsafe { __android_log_write(ANDROID_LOG_WARN, tag.as_ptr(), text.as_ptr()) };
+}
 
 fn c_string(text: &str) -> CString {
     CString::new(text.replace('\0', " ")).unwrap_or_default()
@@ -110,8 +117,13 @@ fn get(id: u64) -> Option<Arc<AndroidSurface>> {
 }
 
 pub(crate) fn detach(id: u64, timeout: Duration) {
-    if let Some(surface) = get(id) {
-        surface.detach(timeout);
+    if let Some(surface) = get(id)
+        && !surface.detach(timeout)
+    {
+        // libvlc may still render to a surface Android is destroying.
+        log_warn(&format!(
+            "the video output kept the surface past {timeout:?}"
+        ));
     }
 }
 

@@ -11,6 +11,13 @@ pub enum Command {
         item: MediaItem,
         generation: u64,
     },
+    /// Load as [`Command::Load`] does, but stay paused on the first frame
+    /// (the engine then reports [`EngineState::Paused`]). For a media
+    /// reopened to swap its video in or out, which then seeks back.
+    LoadPaused {
+        item: MediaItem,
+        generation: u64,
+    },
     Pause,
     Resume,
     SeekTo {
@@ -30,6 +37,13 @@ pub enum Command {
     /// Stop and let go of every video resource: the video surface went away
     /// (Android). A later Load starts over.
     Suspend,
+    /// Whether the loads that follow open video. Off while the video
+    /// surface is gone and playback goes on (Android background playback).
+    /// libvlc 4 keeps a video output across track changes, so video only
+    /// comes and goes with a reload.
+    SetVideo {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -134,6 +134,14 @@ pub struct Player {
     load_waits_for_surface: bool,
     /// Where to resume once the surface is back.
     resume: Option<Resume>,
+    /// The surface went away while playing: playback goes on with video off
+    /// (background playback), and loads go ahead without video.
+    video_off: bool,
+    /// A media reopened paused to swap its video, and where it goes on.
+    swap: Option<Swap>,
+    /// After a swap's seek: time reports from before it (the reopened
+    /// media's start, sent from another libvlc thread) may still come.
+    settling: Option<Settling>,
     /// Pause as soon as the resumed media plays.
     pause_on_play: bool,
     /// A restore waiting for documents to open.
@@ -162,6 +170,23 @@ struct WaitingDocument {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct Swap {
+    time_us: i64,
+    play: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Settling {
+    target_us: i64,
+    /// Reports ignored so far; a seek that did not happen shows after a few.
+    ignored: u8,
+}
+
+/// How far short of a swap's seek target a time report is taken as stale.
+const SETTLE_MARGIN_US: i64 = 1_000_000;
+const SETTLE_MAX_IGNORED: u8 = 3;
+
+#[derive(Clone, Copy, Debug)]
 struct Resume {
     time_us: i64,
     paused: bool,
@@ -182,6 +207,9 @@ impl Player {
             surface: None,
             load_waits_for_surface: false,
             resume: None,
+            video_off: false,
+            swap: None,
+            settling: None,
             pause_on_play: false,
             restoring: None,
             requests: Vec::new(),
@@ -355,6 +383,9 @@ impl Player {
 
     fn video_surface(&mut self, attached: bool, now_us: i64) -> Vec<Command> {
         self.surface = Some(attached);
+        if attached && self.video_off {
+            return self.video_back(now_us);
+        }
         if attached {
             if !self.load_waits_for_surface {
                 return Vec::new();
@@ -374,8 +405,18 @@ impl Player {
                 generation: self.generation,
             }];
         }
+        if self.video_off {
+            return Vec::new();
+        }
         let m = &mut self.model;
-        let active = matches!(m.status, Status::Opening | Status::Playing | Status::Paused);
+        if m.status == Status::Playing && !self.load_waits_for_surface {
+            // Background playback: the media reopens without video where it
+            // is, which lets go of the surface, and plays on.
+            self.video_off = true;
+            let time_us = m.timepoint.map(|t| t.time_at(now_us)).unwrap_or(0);
+            return self.swap_video(false, time_us, false);
+        }
+        let active = matches!(m.status, Status::Opening | Status::Paused);
         if !active || self.load_waits_for_surface {
             return Vec::new();
         }
@@ -396,10 +437,67 @@ impl Player {
         vec![Command::Suspend]
     }
 
+    /// The surface is back after background playback: the media reopens
+    /// with video where it is, paused if it was (so the frame shows). One
+    /// that was still opening starts over with video.
+    fn video_back(&mut self, now_us: i64) -> Vec<Command> {
+        self.video_off = false;
+        let m = &self.model;
+        let (time_us, paused) = match m.status {
+            Status::Playing | Status::Paused => (
+                m.timepoint.map(|t| t.time_at(now_us)).unwrap_or(0),
+                m.status == Status::Paused,
+            ),
+            Status::Opening => (self.pending_seek_us.take().unwrap_or(0), false),
+            _ => return vec![Command::SetVideo { enabled: true }],
+        };
+        self.swap_video(true, time_us, paused)
+    }
+
+    /// Reopen the current media with video on or off. It opens paused on
+    /// its first frame, then seeks to `time_us` and plays on unless
+    /// `paused` (see `on_engine`). The status stays: to the user, playback
+    /// just goes on.
+    fn swap_video(&mut self, video: bool, time_us: i64, paused: bool) -> Vec<Command> {
+        let set = Command::SetVideo { enabled: video };
+        let Some(item) = self.model.current().cloned() else {
+            return vec![set];
+        };
+        self.generation += 1;
+        self.swap = Some(Swap {
+            time_us,
+            play: !paused,
+        });
+        self.settling = None;
+        // The clock stops where it was while the media reopens.
+        if let Some(tp) = &mut self.model.timepoint {
+            *tp = Timepoint::paused(time_us, tp.length_us);
+        }
+        vec![
+            set,
+            Command::LoadPaused {
+                item,
+                generation: self.generation,
+            },
+        ]
+    }
+
     fn on_engine(&mut self, event: EngineEvent) -> Vec<Command> {
         if self.load_waits_for_surface {
             // Suspended: whatever the released player still reports is stale.
             return Vec::new();
+        }
+        if self.swap.is_some() {
+            return self.on_swap_event(event);
+        }
+        if let (Some(settling), EngineEvent::Time(tp)) = (&mut self.settling, &event) {
+            if tp.time_us + SETTLE_MARGIN_US < settling.target_us
+                && settling.ignored < SETTLE_MAX_IGNORED
+            {
+                settling.ignored += 1;
+                return Vec::new();
+            }
+            self.settling = None;
         }
         let m = &mut self.model;
         let active = matches!(m.status, Status::Opening | Status::Playing | Status::Paused);
@@ -461,8 +559,67 @@ impl Player {
         Vec::new()
     }
 
+    /// While a media reopens to swap its video: it paused on its first frame
+    /// once it reports Paused (the media it replaces never does), so it
+    /// seeks back and goes on. Until then its states and times, and the old
+    /// media's, would only make the screen flicker.
+    fn on_swap_event(&mut self, event: EngineEvent) -> Vec<Command> {
+        match event {
+            EngineEvent::State(EngineState::Paused) => {
+                let swap = self.swap.take().expect("swapping");
+                let mut commands = Vec::new();
+                if swap.time_us > 0 {
+                    commands.push(Command::SeekTo {
+                        time_us: swap.time_us,
+                        fast: false,
+                    });
+                    self.settling = Some(Settling {
+                        target_us: swap.time_us,
+                        ignored: 0,
+                    });
+                }
+                if swap.play {
+                    commands.push(Command::Resume);
+                }
+                commands
+            }
+            EngineEvent::State(EngineState::Error)
+            | EngineEvent::MediaStopping {
+                reason: StopReason::Error,
+                ..
+            } if self.generation_matches(&event) => {
+                self.swap = None;
+                self.on_engine(event)
+            }
+            EngineEvent::State(_)
+            | EngineEvent::MediaStopping { .. }
+            | EngineEvent::Time(_)
+            | EngineEvent::TimePaused { .. }
+            | EngineEvent::SeekStarted(_) => Vec::new(),
+            // Tracks, capabilities and the rest describe the same media.
+            other => {
+                let swap = self.swap.take();
+                let commands = self.on_engine(other);
+                self.swap = swap;
+                commands
+            }
+        }
+    }
+
+    /// Whether a stop is about the current media (states always are).
+    fn generation_matches(&self, event: &EngineEvent) -> bool {
+        match event {
+            EngineEvent::MediaStopping { generation, .. } => {
+                generation.is_none_or(|g| g == self.generation)
+            }
+            _ => true,
+        }
+    }
+
     fn load(&mut self, index: usize) -> Vec<Command> {
         self.generation += 1;
+        self.swap = None;
+        self.settling = None;
         let item = self.model.queue[index].clone();
         let m = &mut self.model;
         m.index = Some(index);
@@ -477,7 +634,7 @@ impl Player {
         self.pending_seek_us = None;
         self.resume = None;
         self.pause_on_play = false;
-        if self.surface == Some(false) {
+        if self.surface == Some(false) && !self.video_off {
             self.load_waits_for_surface = true;
             return Vec::new();
         }
@@ -514,6 +671,7 @@ impl Player {
     }
 
     fn seek(&mut self, time_us: i64, now_us: i64) -> Vec<Command> {
+        self.settling = None;
         let m = &mut self.model;
         let time_us = match m.length_us() {
             Some(len) => time_us.clamp(0, len),

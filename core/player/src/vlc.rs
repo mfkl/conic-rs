@@ -100,6 +100,8 @@ pub struct VlcEngine {
     /// cannot be reused while libvlc may still report about them.
     medias: VecDeque<*mut sys::libvlc_media_t>,
     shared: Box<Shared>,
+    /// Whether loads open video ([`Command::SetVideo`]).
+    video_enabled: bool,
     /// Where video goes; kept to set up a new player after Suspend (and, on
     /// Android, to keep the surface alive as long as a player renders to it).
     video: VideoOutput,
@@ -157,6 +159,7 @@ impl VlcEngine {
             player,
             medias: VecDeque::new(),
             shared,
+            video_enabled: true,
             video: options.video,
         })
     }
@@ -177,7 +180,8 @@ impl VlcEngine {
         }
     }
 
-    fn load(&mut self, item: &crate::MediaItem, generation: u64) {
+    /// Open `item` and play it, or stay paused on its first frame.
+    fn load(&mut self, item: &crate::MediaItem, generation: u64, paused: bool) {
         // An Android window takes one producer at a time, and libvlc 4 does
         // not let go of the previous media's video output before the next
         // one opens: start each media on a fresh player.
@@ -203,6 +207,18 @@ impl VlcEngine {
         };
         if media.is_null() {
             return fail(&self.shared);
+        }
+        let mut options = Vec::new();
+        if !self.video_enabled {
+            options.push(":no-video".to_owned());
+        }
+        if paused {
+            options.push(":start-paused".to_owned());
+        }
+        for option in options {
+            let option = CString::new(option).expect("no NUL in the options above");
+            // SAFETY: a valid media and C string; libvlc copies the option.
+            unsafe { sys::libvlc_media_add_option(media, option.as_ptr()) };
         }
 
         {
@@ -295,7 +311,8 @@ impl Engine for VlcEngine {
     fn execute(&mut self, command: Command) {
         // SAFETY (every block below): self.player is valid until Drop.
         match command {
-            Command::Load { item, generation } => self.load(&item, generation),
+            Command::Load { item, generation } => self.load(&item, generation, false),
+            Command::LoadPaused { item, generation } => self.load(&item, generation, true),
             Command::Pause => unsafe { sys::libvlc_media_player_set_pause(self.player, 1) },
             Command::Resume => unsafe { sys::libvlc_media_player_set_pause(self.player, 0) },
             Command::SeekTo { time_us, fast } => unsafe {
@@ -325,6 +342,7 @@ impl Engine for VlcEngine {
                 self.shared.sink.send(EngineEvent::VideoSize(size));
             }
             Command::Suspend => self.suspend(),
+            Command::SetVideo { enabled } => self.video_enabled = enabled,
         }
     }
 }

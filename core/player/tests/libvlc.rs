@@ -236,3 +236,59 @@ fn a_restored_session_comes_back_paused_where_it_was() {
         2 * S
     );
 }
+
+/// Every model for `how_long`, with the time each shows when it arrives.
+fn collect(rx: &Receiver<PlayerModel>, how_long: Duration) -> Vec<(PlayerModel, i64)> {
+    let deadline = Instant::now() + how_long;
+    let mut models = Vec::new();
+    while let Ok(m) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let time = m.timepoint.map_or(-1, |t| t.time_at(VlcClock.now_us()));
+        models.push((m, time));
+    }
+    models
+}
+
+#[test]
+fn video_swaps_out_and_back_in_where_playback_is() {
+    let (player, rx) = start();
+    player.send(Intent::Open {
+        items: vec![fixture("tracks.mkv")],
+        start: 0,
+    });
+    wait_for(&rx, Duration::from_secs(5), "it plays past 1 s", |m| {
+        m.status == Status::Playing
+            && m.timepoint
+                .is_some_and(|t| t.time_at(VlcClock.now_us()) > S)
+    });
+
+    // The surface goes: the media reopens without video where it was.
+    player.send(Intent::VideoSurface { attached: true });
+    player.send(Intent::VideoSurface { attached: false });
+    let models = collect(&rx, Duration::from_millis(1200));
+    assert!(
+        models
+            .iter()
+            .all(|(m, t)| m.status == Status::Playing && *t > 900_000),
+        "plays on from where it was: {:?}",
+        models
+            .iter()
+            .map(|(m, t)| (m.status, t))
+            .collect::<Vec<_>>()
+    );
+
+    player.send(Intent::PlayPause);
+    let paused = wait_for(&rx, Duration::from_secs(3), "it pauses", |m| {
+        m.status == Status::Paused && m.timepoint.is_some_and(|t| t.system_date_us.is_none())
+    });
+    let at = paused.timepoint.unwrap().time_us;
+
+    // The surface is back: reopened with video, paused there.
+    player.send(Intent::VideoSurface { attached: true });
+    let models = collect(&rx, Duration::from_millis(1500));
+    let (last, time) = models.last().expect("the reload reports");
+    assert_eq!(last.status, Status::Paused);
+    assert!(
+        (time - at).abs() < 250_000,
+        "paused at {time} us, was {at} us"
+    );
+}
