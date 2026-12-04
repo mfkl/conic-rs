@@ -1,0 +1,3 @@
+# libvlc's headers, byte for byte: fetch.py --check-headers compares them
+# with each pinned build's, also on checkouts that convert line endings.
+core/vlc-sys/include/vlc/*.h -text
