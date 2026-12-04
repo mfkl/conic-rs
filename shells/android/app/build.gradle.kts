@@ -23,7 +23,15 @@ android {
 }
 
 dependencies {
-    implementation(project(":core"))
+    val coreAar = findProperty("conic.coreAar") as String?
+    if (coreAar == null) {
+        implementation(project(":core"))
+    } else {
+        // A file dependency carries no POM: add the core's own dependencies
+        // (core/ffi/android/build.gradle.kts) by hand.
+        implementation(files(rootDir.resolve(coreAar)))
+        implementation("net.java.dev.jna:jna:5.19.1@aar")
+    }
     implementation(platform("androidx.compose:compose-bom:2026.03.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")

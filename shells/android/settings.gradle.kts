@@ -15,7 +15,10 @@ dependencyResolutionManagement {
 
 rootProject.name = "conic"
 include(":app")
-// The core .aar, built from source for now. CI will publish it (M7) and the
-// app will take it from a Maven repository instead, with no Rust toolchain.
-include(":core")
-project(":core").projectDir = file("../../core/ffi/android")
+// The core .aar. By default it is built from source, which needs the Rust
+// toolchain (see core/ffi/android). -Pconic.coreAar=<path> takes a prebuilt
+// one instead, such as CI's conic-core-aar artifact, and needs no Rust.
+if (providers.gradleProperty("conic.coreAar").orNull == null) {
+    include(":core")
+    project(":core").projectDir = file("../../core/ffi/android")
+}

@@ -1,0 +1,125 @@
+# Tests the core, builds it as an Android library (.aar), and builds the
+# Android app from that .aar alone, with no Rust toolchain.
+#
+# The .aar is a workflow artifact, conic-core-aar. To build the app from it:
+#
+#   gh run download --repo mfkl/conic-rs -n conic-core-aar -D shells/android/prebuilt
+#   cd shells/android && ./gradlew -Pconic.coreAar=prebuilt/core-release.aar assembleDebug
+
+name: core
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CONIC_LIBVLC_CACHE: ${{ github.workspace }}/.libvlc-cache
+
+jobs:
+  test:
+    name: cargo test (win64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-win64-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        run: python engine/fetch.py win64 --check-headers
+      - name: Install the pinned Rust toolchain
+        working-directory: core
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Test
+        working-directory: core
+        run: cargo test --workspace --locked
+
+  android-core:
+    name: core .aar (arm64-v8a, x86_64)
+    runs-on: ubuntu-latest
+    env:
+      ABIS: arm64-v8a,x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-android-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        run: |
+          for abi in ${ABIS//,/ }; do
+            python engine/fetch.py "android-$abi" --check-headers
+          done
+      - name: Install the pinned Rust toolchain and Android targets
+        working-directory: core
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Install cargo-ndk
+        working-directory: core
+        run: cargo ndk --version 2>/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Install the NDK
+        # The version core/ffi/android/build.gradle.kts asks for.
+        run: |
+          ndk=$(grep -oP 'ndkVersion = "\K[^"]+' core/ffi/android/build.gradle.kts)
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the .aar
+        working-directory: shells/android
+        run: ./gradlew --no-daemon -Pconic.abis=$ABIS :core:assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conic-core-aar
+          path: core/ffi/android/build/outputs/aar/core-release.aar
+          if-no-files-found: error
+      - name: Upload the native libraries as cargo built them
+        # Kept for crash symbolication: the .aar's copies may be stripped.
+        uses: actions/upload-artifact@v4
+        with:
+          name: conic-core-native-libs
+          path: core/ffi/android/build/rust/jniLibs
+          if-no-files-found: error
+
+  android-app:
+    name: Android app from the prebuilt .aar
+    needs: android-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/download-artifact@v4
+        with:
+          name: conic-core-aar
+          path: shells/android/prebuilt
+      - name: Remove Rust, so the build proves it needs none
+        run: rm -rf "$HOME/.cargo" "$HOME/.rustup"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the app
+        working-directory: shells/android
+        run: ./gradlew --no-daemon -Pconic.coreAar=prebuilt/core-release.aar :app:assembleDebug
