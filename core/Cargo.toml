@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["vlc-sys", "platform", "player", "presenters", "ffi"]
+members = ["vlc-sys", "platform", "library", "player", "presenters", "ffi"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 vlc-sys = { path = "vlc-sys" }
 platform = { path = "platform" }
+library = { path = "library" }
 player = { path = "player" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

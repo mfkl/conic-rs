@@ -1,0 +1,11 @@
+[package]
+name = "library"
+description = "What media there is: folders now, the media library and network browsing later"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

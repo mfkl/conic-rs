@@ -4,8 +4,10 @@
 use crate::PlayerScreenState;
 
 pub const APP_NAME: &str = "Conic";
-pub const OPEN_HINT: &str = "Drop a file here, or press Ctrl+O to open one";
+pub const OPEN_HINT: &str = "Drop files or a folder here, or press Ctrl+O to open a file";
 pub const OPEN_FILES: &str = "Open file\u{2026}\tCtrl+O";
+pub const OPEN_FOLDER: &str = "Open folder\u{2026}\tCtrl+Shift+O";
+pub const BACK_TO_FOLDER: &str = "Back to folder\tEsc";
 pub const AUDIO: &str = "Audio";
 pub const SUBTITLES: &str = "Subtitles";
 pub const FULL_SCREEN: &str = "Full screen\tF";
@@ -25,10 +27,15 @@ pub const MEDIA_FILE_PATTERN: &str = "*.mkv;*.mp4;*.m4v;*.mov;*.avi;*.webm;*.wmv
 
 /// The window title: the media title first, then the app.
 pub fn window_title(state: &PlayerScreenState) -> String {
-    if state.title.is_empty() {
+    titled(&state.title)
+}
+
+/// A window title: what is shown (a media, a folder) first, then the app.
+pub fn titled(what: &str) -> String {
+    if what.is_empty() {
         APP_NAME.to_owned()
     } else {
-        format!("{} - {APP_NAME}", state.title)
+        format!("{what} - {APP_NAME}")
     }
 }
 

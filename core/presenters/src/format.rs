@@ -65,3 +65,32 @@ pub const SUBTITLES_OFF: &str = "Off";
 pub fn cannot_play(title: &str) -> String {
     format!("Cannot play {title}")
 }
+
+/// A file size as Windows Explorer shows it: "820 bytes", "12.4 KB",
+/// "1.5 GB" (units of 1024).
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub const COLUMN_NAME: &str = "Name";
+pub const COLUMN_TYPE: &str = "Type";
+pub const COLUMN_SIZE: &str = "Size";
+pub const NO_MEDIA: &str = "No media files in this folder";
+
+pub fn cannot_open_folder(name: &str) -> String {
+    format!("Cannot open {name}")
+}

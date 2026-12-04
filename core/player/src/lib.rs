@@ -18,6 +18,7 @@ mod machine;
 mod media;
 pub mod resume;
 pub mod runtime;
+pub mod thumbnails;
 mod timepoint;
 mod track;
 pub mod vlc;

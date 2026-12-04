@@ -5,12 +5,14 @@
 //! The player presenter is common to both presenter sets; `mobile` and
 //! `desktop` hold what differs (navigation, windows) as it arrives.
 
+pub mod folder;
 pub mod format;
 pub mod player;
 
 pub mod desktop;
 pub mod mobile {}
 
+pub use folder::{FolderPresenter, FolderRow, FolderScreenState, Thumbnails};
 pub use player::{
     Location, PlayPause, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState,
     TrackOption, VideoRect, fit_video, present,

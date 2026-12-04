@@ -387,6 +387,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "library"
+version = "0.1.0"
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -456,6 +460,7 @@ dependencies = [
 name = "presenters"
 version = "0.1.0"
 dependencies = [
+ "library",
  "platform",
  "player",
 ]

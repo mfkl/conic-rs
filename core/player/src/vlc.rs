@@ -199,20 +199,7 @@ impl VlcEngine {
                 // SAFETY: mrl is a valid C string.
                 unsafe { sys::libvlc_media_new_location(mrl.as_ptr()) }
             }
-            None => {
-                let Some(path) = item.path.to_str() else {
-                    return fail(&self.shared);
-                };
-                // libvlc 4 on Windows opens nothing for `C:/dir/file`, which
-                // Windows itself accepts: hand it backslashes.
-                #[cfg(windows)]
-                let path = path.replace('/', "\\");
-                let Ok(path) = CString::new(path) else {
-                    return fail(&self.shared);
-                };
-                // SAFETY: path is a valid UTF-8 C string, as libvlc expects on every OS.
-                unsafe { sys::libvlc_media_new_path(path.as_ptr()) }
-            }
+            None => media_for_path(&item.path),
         };
         if media.is_null() {
             return fail(&self.shared);
@@ -550,4 +537,20 @@ unsafe extern "C" fn on_seek(
     if let Some(value) = value {
         shared.sink.send(EngineEvent::SeekStarted(timepoint(value)));
     }
+}
+
+/// A new media for a local file, or null if libvlc cannot take the path.
+pub(crate) fn media_for_path(path: &std::path::Path) -> *mut sys::libvlc_media_t {
+    let Some(path) = path.to_str() else {
+        return std::ptr::null_mut();
+    };
+    // libvlc 4 on Windows opens nothing for `C:/dir/file`, which Windows
+    // itself accepts: hand it backslashes.
+    #[cfg(windows)]
+    let path = path.replace('/', "\\");
+    let Ok(path) = CString::new(path) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: path is a valid UTF-8 C string, as libvlc expects on every OS.
+    unsafe { sys::libvlc_media_new_path(path.as_ptr()) }
 }

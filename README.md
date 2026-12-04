@@ -58,7 +58,8 @@ cover every platform at once.
          ▼                        ▼                                             ▼
  ┌──────────────────────────────────────────────────────────────────────────────────┐
  │ presenters   screen states, strings, shared layout rules                         │
- │ player       queue and playback state machine, libvlc engine                     │
+ │ library      what media there is: local folders now, the media library later     │
+ │ player       queue, playback state machine, libvlc engine and thumbnails         │
  │ vlc-sys      libvlc bindings                                                     │
  └──────────────────────────────────────────────────────────────────────────────────┘
                                  libvlc 4 (prebuilt, pinned per platform)
@@ -96,7 +97,7 @@ cover every platform at once.
 
 ```
 engine/          libvlc pins and fetch script
-core/            Rust workspace: vlc-sys, platform, player, presenters, ffi
+core/            Rust workspace: vlc-sys, platform, library, player, presenters, ffi
 shells/windows/  Win32 app
 shells/android/  Compose app
 ```
