@@ -246,7 +246,9 @@ fn the_presenter_publishes_screen_states() {
     let presenter = PlayerPresenter::start(
         |sink| Ok(Instant(sink)),
         FakeClock::at(0),
+        None,
         move |s| tx.send(s).unwrap(),
+        |_| {},
     )
     .unwrap();
     presenter.send(PlayerIntent::OpenFiles {

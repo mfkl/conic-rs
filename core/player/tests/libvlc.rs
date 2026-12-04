@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use player::runtime::{self, PlayerHandle};
 use player::vlc::{VlcClock, VlcEngine, VlcOptions};
-use player::{Intent, MediaItem, PlayerModel, Status};
+use player::{Clock, Intent, MediaItem, PlayerModel, Status};
 
 const S: i64 = 1_000_000;
 
@@ -29,9 +29,11 @@ fn start() -> (PlayerHandle, Receiver<PlayerModel>) {
     let handle = runtime::spawn(
         move |sink| VlcEngine::new(sink, options),
         VlcClock,
+        None,
         move |m: &PlayerModel| {
             let _ = tx.send(m.clone());
         },
+        |_| {},
     )
     .expect("libvlc starts");
     (handle, rx)
@@ -200,4 +202,34 @@ fn a_path_with_forward_slashes_plays() {
     wait_for(&rx, Duration::from_secs(5), "it plays", |m| {
         m.status == Status::Playing
     });
+}
+
+#[test]
+fn a_restored_session_comes_back_paused_where_it_was() {
+    use player::resume::{SavedItem, Snapshot, Source};
+    let (player, rx) = start();
+    player.send(Intent::Restore(Snapshot {
+        items: vec![SavedItem {
+            source: Source::Path(fixture("tracks.mkv").path),
+            title: "tracks".into(),
+        }],
+        index: 0,
+        time_us: 2 * S,
+    }));
+    let paused = wait_for(&rx, Duration::from_secs(5), "it pauses", |m| {
+        m.status == Status::Paused && m.length_us().is_some()
+    });
+    // Give a late seek or a late pause the time to show.
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut last = paused;
+    while let Ok(m) = rx.try_recv() {
+        last = m;
+    }
+    assert_eq!(last.status, Status::Paused);
+    let time = last.timepoint.expect("a timepoint").time_at(VlcClock.now_us());
+    assert!(
+        (2 * S - S / 4..=2 * S + S / 4).contains(&time),
+        "paused at {time} us, restored at {} us",
+        2 * S
+    );
 }

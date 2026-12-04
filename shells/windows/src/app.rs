@@ -206,10 +206,13 @@ pub fn run(options: Options) -> Result<i32> {
                 )
             },
             VlcClock,
+            None,
             move |state| {
                 *inbox.lock().unwrap() = Some(state);
                 notify(target);
             },
+            // No store, so nothing is restored and no request is made.
+            |_| {},
         );
         match presenter {
             Ok(p) => *app.presenter.borrow_mut() = Some(p),

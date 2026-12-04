@@ -1,13 +1,18 @@
 //! Runs a [`Player`] and its [`Engine`] on one thread.
 //!
-//! Intents from the shell and events from libvlc (sent from libvlc's threads)
-//! arrive on one channel. The thread applies them in order, runs the returned
-//! commands, and publishes the model after each batch when it changed. Nothing
-//! is shared between threads but the channel.
+//! Intents from the shell, its answers to platform requests and events from
+//! libvlc (sent from libvlc's threads) arrive on one channel. The thread
+//! applies them in order, runs the returned commands, passes platform
+//! requests on, and publishes the model after each batch when it changed,
+//! saving the session to the store when [`Autosave`] says so. Nothing is
+//! shared between threads but the channel.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
+use platform::{Output, Request};
+
+use crate::resume::{Autosave, Save, Store};
 use crate::{Clock, Engine, EngineError, EngineEvent, Intent, Msg, Player, PlayerModel};
 
 enum Envelope {
@@ -37,6 +42,11 @@ impl PlayerHandle {
     pub fn send(&self, intent: Intent) {
         let _ = self.tx.send(Envelope::Msg(Msg::Intent(intent)));
     }
+
+    /// Answer a platform request.
+    pub fn resolve(&self, id: u64, output: Output) {
+        let _ = self.tx.send(Envelope::Msg(Msg::Platform { id, output }));
+    }
 }
 
 impl Drop for PlayerHandle {
@@ -49,17 +59,22 @@ impl Drop for PlayerHandle {
 }
 
 /// Start a player thread. `make_engine` runs on that thread, so the engine
-/// need not be `Send`. `on_model` runs on it too, after each change.
-pub fn spawn<E, F, C, O>(
+/// need not be `Send`. `on_model` runs on it too, after each change, and
+/// `on_request` for each platform request; answers come back through
+/// [`PlayerHandle::resolve`]. With a `store`, the session is saved to it.
+pub fn spawn<E, F, C, O, R>(
     make_engine: F,
     clock: C,
+    store: Option<Box<dyn Store>>,
     mut on_model: O,
+    mut on_request: R,
 ) -> Result<PlayerHandle, EngineError>
 where
     E: Engine,
     F: FnOnce(EventSink) -> Result<E, EngineError> + Send + 'static,
     C: Clock + Send + 'static,
     O: FnMut(&PlayerModel) + Send + 'static,
+    R: FnMut(Request) + Send + 'static,
 {
     let (tx, rx) = mpsc::channel();
     let sink = EventSink(tx.clone());
@@ -78,7 +93,13 @@ where
                     return;
                 }
             };
-            run(&rx, &mut engine, &clock, &mut on_model);
+            let mut out = Outputs {
+                on_model: &mut on_model,
+                on_request: &mut on_request,
+                store,
+                autosave: Autosave::new(),
+            };
+            run(&rx, &mut engine, &clock, &mut out);
         })
         .map_err(|e| EngineError(format!("cannot start the player thread: {e}")))?;
 
@@ -100,15 +121,22 @@ where
     }
 }
 
-fn run<E: Engine>(
+struct Outputs<'a, O, R> {
+    on_model: &'a mut O,
+    on_request: &'a mut R,
+    store: Option<Box<dyn Store>>,
+    autosave: Autosave,
+}
+
+fn run<E: Engine, O: FnMut(&PlayerModel), R: FnMut(Request)>(
     rx: &Receiver<Envelope>,
     engine: &mut E,
     clock: &impl Clock,
-    on_model: &mut impl FnMut(&PlayerModel),
+    out: &mut Outputs<'_, O, R>,
 ) {
     let mut player = Player::new();
     let mut published = player.model().clone();
-    on_model(&published);
+    (out.on_model)(&published);
 
     while let Ok(first) = rx.recv() {
         let mut next = Some(first);
@@ -119,13 +147,24 @@ fn run<E: Engine>(
                     for command in player.update(msg, clock.now_us()) {
                         engine.execute(command);
                     }
+                    for request in player.take_requests() {
+                        (out.on_request)(request);
+                    }
                 }
             }
             next = rx.try_recv().ok();
         }
         if *player.model() != published {
             published = player.model().clone();
-            on_model(&published);
+            (out.on_model)(&published);
+            if let Some(store) = &mut out.store {
+                // A failed save only loses that save: playback goes on.
+                let _ = match out.autosave.check(&published, clock.now_us()) {
+                    Some(Save::Write(snapshot)) => store.save(&snapshot),
+                    Some(Save::Clear) => store.clear(),
+                    None => Ok(()),
+                };
+            }
         }
     }
 }

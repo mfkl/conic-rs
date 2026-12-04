@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use player::resume::FileStore;
 use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
 use player::{Clock, EngineError};
 use presenters::{PlayerIntent, PlayerPresenter, PlayerScreenState};
@@ -162,10 +163,13 @@ impl From<Timepoint> for player::Timepoint {
     }
 }
 
-/// Receives every new screen state, on the player thread.
+/// Receives every new screen state and platform request, on the player
+/// thread. Answer requests with [`PlayerSession::resolve`], from any thread;
+/// do not block this one performing them.
 #[uniffi::export(with_foreign)]
 pub trait ScreenObserver: Send + Sync {
     fn on_screen(&self, screen: PlayerScreen);
+    fn on_request(&self, request: PlatformRequest);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -173,6 +177,50 @@ pub struct Location {
     /// An MRL such as `fd://12` or `file:///...`.
     pub mrl: String,
     pub title: String,
+    /// A URI to open the media again in a later run, when `mrl` does not
+    /// outlive the process: the `content://` URI behind an `fd://`.
+    pub uri: Option<String>,
+}
+
+/// A platform service the core asks for: perform it, then answer with
+/// [`PlayerSession::resolve`] and this id.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PlatformRequest {
+    pub id: u64,
+    pub effect: PlatformEffect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PlatformEffect {
+    /// Open the document at `uri` (handed over in an earlier run) and answer
+    /// with an MRL libvlc can open, such as `fd://12`.
+    OpenDocument { uri: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PlatformOutput {
+    Opened { mrl: String },
+    Failed,
+}
+
+impl From<platform::Request> for PlatformRequest {
+    fn from(r: platform::Request) -> Self {
+        PlatformRequest {
+            id: r.id,
+            effect: match r.effect {
+                platform::Effect::OpenDocument { uri } => PlatformEffect::OpenDocument { uri },
+            },
+        }
+    }
+}
+
+impl From<PlatformOutput> for platform::Output {
+    fn from(o: PlatformOutput) -> Self {
+        match o {
+            PlatformOutput::Opened { mrl } => platform::Output::Opened { mrl },
+            PlatformOutput::Failed => platform::Output::Failed,
+        }
+    }
 }
 
 /// One player: its thread, libvlc instance and video surface.
@@ -185,11 +233,15 @@ pub struct PlayerSession {
 
 #[uniffi::export]
 impl PlayerSession {
-    /// Start a player. `libvlc_args` go to `libvlc_new`.
+    /// Start a player. `libvlc_args` go to `libvlc_new`. With a
+    /// `state_dir` (the app's private files folder), the queue and position
+    /// are saved there and the last session comes back, paused, when a
+    /// session starts.
     #[uniffi::constructor]
     pub fn new(
         observer: Arc<dyn ScreenObserver>,
         libvlc_args: Vec<String>,
+        state_dir: Option<String>,
     ) -> Result<Arc<Self>, CoreError> {
         #[cfg(target_os = "android")]
         let (surface_id, surface) = android::register();
@@ -200,14 +252,20 @@ impl PlayerSession {
             #[cfg(not(target_os = "android"))]
             video: VideoOutput::Own,
         };
+        let store =
+            state_dir.map(|dir| FileStore::new(std::path::Path::new(&dir).join("session.json")));
+        let requests = observer.clone();
         let presenter = PlayerPresenter::start(
             move |sink| VlcEngine::new(sink, options),
             VlcClock,
+            store,
             move |state| observer.on_screen(state.into()),
+            move |request| requests.on_request(request.into()),
         )?;
         // No surface until the shell's SurfaceView exists: loads wait for it.
         #[cfg(target_os = "android")]
         presenter.send(PlayerIntent::VideoSurface { attached: false });
+        presenter.restore();
         Ok(Arc::new(PlayerSession {
             presenter,
             #[cfg(target_os = "android")]
@@ -232,9 +290,21 @@ impl PlayerSession {
 
     pub fn open_locations(&self, items: Vec<Location>, start: u32) {
         self.send(PlayerIntent::OpenLocations {
-            items: items.into_iter().map(|l| (l.mrl, l.title)).collect(),
+            items: items
+                .into_iter()
+                .map(|l| presenters::Location {
+                    mrl: l.mrl,
+                    title: l.title,
+                    uri: l.uri,
+                })
+                .collect(),
             start: start as usize,
         });
+    }
+
+    /// Answer the platform request `id`.
+    pub fn resolve(&self, id: u64, output: PlatformOutput) {
+        self.presenter.resolve(id, output.into());
     }
 
     pub fn play_pause(&self) {

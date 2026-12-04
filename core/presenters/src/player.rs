@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use platform::{Output, Request};
+use player::resume::FileStore;
 use player::runtime::{self, EventSink, PlayerHandle};
 use player::{
     Clock, Engine, EngineError, Intent, MediaItem, PlayerError, PlayerModel, Status, Timepoint,
@@ -95,6 +97,17 @@ pub struct TrackOption {
     pub selected: bool,
 }
 
+/// Media a platform handed over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// What libvlc opens, such as `fd://12` or `file:///...`.
+    pub mrl: String,
+    pub title: String,
+    /// A URI the shell can open again in a later run, when `mrl` does not
+    /// outlive the process (an Android `content://` URI for an `fd://`).
+    pub uri: Option<String>,
+}
+
 /// What a player screen can ask for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerIntent {
@@ -102,10 +115,9 @@ pub enum PlayerIntent {
         paths: Vec<PathBuf>,
         start: usize,
     },
-    /// Open media a platform handed over as MRLs, such as `fd://12`, each
-    /// with the title to show.
+    /// Open media a platform handed over as MRLs, such as `fd://12`.
     OpenLocations {
-        items: Vec<(String, String)>,
+        items: Vec<Location>,
         start: usize,
     },
     PlayPause,
@@ -140,7 +152,13 @@ impl From<PlayerIntent> for Intent {
             PlayerIntent::OpenLocations { items, start } => Intent::Open {
                 items: items
                     .into_iter()
-                    .map(|(mrl, title)| MediaItem::from_mrl(mrl, title))
+                    .map(|l| {
+                        let item = MediaItem::from_mrl(l.mrl, l.title);
+                        match l.uri {
+                            Some(uri) => item.with_uri(uri),
+                            None => item,
+                        }
+                    })
                     .collect(),
                 start,
             },
@@ -230,29 +248,61 @@ fn options(tracks: &[Track]) -> Vec<TrackOption> {
         .collect()
 }
 
-/// The player screen's entry point: forwards intents, publishes screen states.
+/// The player screen's entry point: forwards intents, publishes screen states
+/// and platform requests.
 pub struct PlayerPresenter {
     handle: PlayerHandle,
+    store: Option<FileStore>,
 }
 
 impl PlayerPresenter {
-    /// Start the player thread. `on_state` runs on it after every change.
-    pub fn start<E, F, C, S>(make_engine: F, clock: C, mut on_state: S) -> Result<Self, EngineError>
+    /// Start the player thread. `on_state` runs on it after every change, and
+    /// `on_request` for each platform request, to answer with
+    /// [`resolve`](Self::resolve). With a `store`, the queue and position are
+    /// saved to it for [`restore`](Self::restore) in a later run.
+    pub fn start<E, F, C, S, R>(
+        make_engine: F,
+        clock: C,
+        store: Option<FileStore>,
+        mut on_state: S,
+        on_request: R,
+    ) -> Result<Self, EngineError>
     where
         E: Engine,
         F: FnOnce(EventSink) -> Result<E, EngineError> + Send + 'static,
         C: Clock + Send + 'static,
         S: FnMut(PlayerScreenState) + Send + 'static,
+        R: FnMut(Request) + Send + 'static,
     {
         let mut last: Option<PlayerScreenState> = None;
-        let handle = runtime::spawn(make_engine, clock, move |model| {
-            let state = present(model);
-            if last.as_ref() != Some(&state) {
-                last = Some(state.clone());
-                on_state(state);
-            }
-        })?;
-        Ok(PlayerPresenter { handle })
+        let handle = runtime::spawn(
+            make_engine,
+            clock,
+            store.clone().map(|s| Box::new(s) as _),
+            move |model| {
+                let state = present(model);
+                if last.as_ref() != Some(&state) {
+                    last = Some(state.clone());
+                    on_state(state);
+                }
+            },
+            on_request,
+        )?;
+        Ok(PlayerPresenter { handle, store })
+    }
+
+    /// Bring back the session the store holds, paused where it was. Mobile
+    /// shells call it after reporting their video surface, so the restored
+    /// media waits for it.
+    pub fn restore(&self) {
+        if let Some(snapshot) = self.store.as_ref().and_then(FileStore::load) {
+            self.handle.send(Intent::Restore(snapshot));
+        }
+    }
+
+    /// Answer a platform request.
+    pub fn resolve(&self, id: u64, output: Output) {
+        self.handle.resolve(id, output);
     }
 
     pub fn send(&self, intent: PlayerIntent) {

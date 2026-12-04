@@ -32,6 +32,7 @@ fn main() {
     let player = runtime::spawn(
         |sink| VlcEngine::new(sink, VlcOptions::default()),
         VlcClock,
+        None,
         move |m: &PlayerModel| {
             let line = describe(m);
             if line != last_line {
@@ -42,6 +43,7 @@ fn main() {
                 let _ = on_end.send(Event::Quit);
             }
         },
+        |_| {},
     )
     .unwrap_or_else(|e| {
         eprintln!("cannot start libvlc: {e}");

@@ -47,8 +47,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Picker and VIEW URIs reach libvlc as a file descriptor. */
+    /**
+     * Picker and VIEW URIs reach libvlc as a file descriptor. The URI goes
+     * along so the core can ask to open it again after a restart; that needs
+     * a persisted read grant, which the picker's documents allow.
+     */
     private fun open(uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            // Not persistable (most VIEW intents): it plays now, but not after a restart.
+        }
         val fd = try {
             contentResolver.openFileDescriptor(uri, "r")?.detachFd()
         } catch (_: Exception) {
@@ -57,6 +66,6 @@ class MainActivity : ComponentActivity() {
         val title = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
             ?: uri.lastPathSegment.orEmpty()
-        vm.session.openLocations(listOf(Location("fd://$fd", title)), 0u)
+        vm.session.openLocations(listOf(Location("fd://$fd", title, uri.toString())), 0u)
     }
 }

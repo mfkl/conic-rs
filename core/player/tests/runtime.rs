@@ -72,7 +72,9 @@ fn intents_and_engine_events_flow_through_one_thread() {
             })
         },
         FakeClock::at(0),
+        None,
         move |m: &PlayerModel| tx.send(m.clone()).unwrap(),
+        |_| {},
     )
     .unwrap();
 
@@ -125,7 +127,9 @@ fn an_engine_that_fails_to_start_is_reported() {
     let result = runtime::spawn(
         |_sink| Err::<FakeEngine, _>(EngineError("no libvlc".into())),
         FakeClock::at(0),
+        None,
         |_: &PlayerModel| {},
+        |_| {},
     );
     assert_eq!(result.err(), Some(EngineError("no libvlc".into())));
 }

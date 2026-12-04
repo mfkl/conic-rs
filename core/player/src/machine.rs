@@ -1,3 +1,6 @@
+use platform::{Effect, Output, Request};
+
+use crate::resume::{Snapshot, Source};
 use crate::{
     Command, EngineEvent, EngineState, MediaItem, StopReason, Timepoint, Track, TrackKind,
     VideoSize,
@@ -35,12 +38,22 @@ pub enum Intent {
     VideoSurface {
         attached: bool,
     },
+    /// Bring back a session saved in an earlier run, paused where it was.
+    /// Ignored once something was opened. Documents are opened again through
+    /// the shell first ([`Effect::OpenDocument`]); the session is restored
+    /// without those that fail, unless the current one does.
+    Restore(Snapshot),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     Intent(Intent),
     Engine(EngineEvent),
+    /// A shell's answer to a [`Request`] from [`Player::take_requests`].
+    Platform {
+        id: u64,
+        output: Output,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +136,29 @@ pub struct Player {
     resume: Option<Resume>,
     /// Pause as soon as the resumed media plays.
     pause_on_play: bool,
+    /// A restore waiting for documents to open.
+    restoring: Option<Restoring>,
+    requests: Vec<Request>,
+    next_request_id: u64,
+}
+
+#[derive(Debug)]
+struct Restoring {
+    index: usize,
+    time_us: i64,
+    /// The queue to restore; `None` where a document is not open (yet).
+    items: Vec<Option<MediaItem>>,
+    /// Documents still unanswered for.
+    waiting: Vec<WaitingDocument>,
+}
+
+#[derive(Debug)]
+struct WaitingDocument {
+    request_id: u64,
+    /// Where it goes in `Restoring::items`.
+    index: usize,
+    uri: String,
+    title: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,11 +183,19 @@ impl Player {
             load_waits_for_surface: false,
             resume: None,
             pause_on_play: false,
+            restoring: None,
+            requests: Vec::new(),
+            next_request_id: 1,
         }
     }
 
     pub fn model(&self) -> &PlayerModel {
         &self.model
+    }
+
+    /// The platform requests made since the last call, for the shell.
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
     }
 
     /// Apply one message at `now_us` (player clock) and return what the
@@ -160,6 +204,7 @@ impl Player {
         match msg {
             Msg::Intent(intent) => self.on_intent(intent, now_us),
             Msg::Engine(event) => self.on_engine(event),
+            Msg::Platform { id, output } => self.on_platform(id, output),
         }
     }
 
@@ -170,6 +215,7 @@ impl Player {
                     return Vec::new();
                 }
                 let start = start.min(items.len() - 1);
+                self.restoring = None;
                 self.model.queue = items;
                 self.load(start)
             }
@@ -221,7 +267,90 @@ impl Player {
                 }]
             }
             Intent::VideoSurface { attached } => self.video_surface(attached, now_us),
+            Intent::Restore(snapshot) => self.start_restore(snapshot),
         }
+    }
+
+    fn start_restore(&mut self, snapshot: Snapshot) -> Vec<Command> {
+        if self.model.index.is_some() || snapshot.index >= snapshot.items.len() {
+            return Vec::new();
+        }
+        let mut restoring = Restoring {
+            index: snapshot.index,
+            time_us: snapshot.time_us.max(0),
+            items: Vec::new(),
+            waiting: Vec::new(),
+        };
+        for (i, saved) in snapshot.items.into_iter().enumerate() {
+            let item = match saved.source {
+                Source::Path(path) => Some(MediaItem {
+                    title: saved.title,
+                    ..MediaItem::from_path(path)
+                }),
+                Source::Mrl(mrl) => Some(MediaItem::from_mrl(mrl, saved.title)),
+                Source::Document(uri) => {
+                    let id = self.next_request_id;
+                    self.next_request_id += 1;
+                    self.requests.push(Request {
+                        id,
+                        effect: Effect::OpenDocument { uri: uri.clone() },
+                    });
+                    restoring.waiting.push(WaitingDocument {
+                        request_id: id,
+                        index: i,
+                        uri,
+                        title: saved.title,
+                    });
+                    None
+                }
+            };
+            restoring.items.push(item);
+        }
+        self.finish_restore(restoring)
+    }
+
+    fn on_platform(&mut self, id: u64, output: Output) -> Vec<Command> {
+        let Some(mut restoring) = self.restoring.take() else {
+            return Vec::new();
+        };
+        if let Some(pos) = restoring.waiting.iter().position(|w| w.request_id == id) {
+            let doc = restoring.waiting.remove(pos);
+            if let Output::Opened { mrl } = output {
+                restoring.items[doc.index] =
+                    Some(MediaItem::from_mrl(mrl, doc.title).with_uri(doc.uri));
+            }
+        }
+        self.finish_restore(restoring)
+    }
+
+    /// Restore once every document was answered for.
+    fn finish_restore(&mut self, restoring: Restoring) -> Vec<Command> {
+        if !restoring.waiting.is_empty() {
+            self.restoring = Some(restoring);
+            return Vec::new();
+        }
+        if restoring.items[restoring.index].is_none() {
+            return Vec::new();
+        }
+        let index = restoring.items[..restoring.index]
+            .iter()
+            .filter(|i| i.is_some())
+            .count();
+        self.model.queue = restoring.items.into_iter().flatten().collect();
+        let commands = self.load(index);
+        let time_us = restoring.time_us;
+        if self.load_waits_for_surface {
+            self.resume = Some(Resume {
+                time_us,
+                paused: true,
+            });
+            self.model.status = Status::Paused;
+        } else {
+            self.pending_seek_us = (time_us > 0).then_some(time_us);
+            self.pause_on_play = true;
+        }
+        self.model.timepoint = Some(Timepoint::paused(time_us, 0));
+        commands
     }
 
     fn video_surface(&mut self, attached: bool, now_us: i64) -> Vec<Command> {

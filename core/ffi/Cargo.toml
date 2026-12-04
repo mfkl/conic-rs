@@ -21,6 +21,7 @@ required-features = ["bindgen-cli"]
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
+platform.workspace = true
 player.workspace = true
 presenters.workspace = true
 uniffi = "0.33.0"

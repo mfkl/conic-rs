@@ -42,6 +42,7 @@ val cargoNdk = tasks.register<Exec>("cargoNdk") {
     description = "Builds libconic_ffi.so for ${abis.joinToString()}"
     workingDir = coreDir
     inputs.dir(coreDir.resolve("ffi/src"))
+    inputs.dir(coreDir.resolve("platform/src"))
     inputs.dir(coreDir.resolve("player/src"))
     inputs.dir(coreDir.resolve("presenters/src"))
     inputs.dir(coreDir.resolve("vlc-sys/src"))

@@ -8,6 +8,7 @@
 //! [`runtime::spawn`] runs it on one thread: intents and engine events arrive
 //! through a single channel, commands go to the engine, and each change of the
 //! model is published to a callback. [`vlc::VlcEngine`] is the libvlc engine.
+//! [`resume`] saves the queue and position so a later run can restore them.
 
 #[cfg(target_os = "android")]
 pub mod android;
@@ -15,6 +16,7 @@ mod clock;
 mod engine;
 mod machine;
 mod media;
+pub mod resume;
 pub mod runtime;
 mod timepoint;
 mod track;

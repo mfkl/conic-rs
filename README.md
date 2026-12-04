@@ -81,6 +81,13 @@ cover every platform at once.
   bindings. On Android, the core suspends playback when the surface goes away
   (Home, rotation) and resumes it at the same position when the surface
   comes back.
+- **Platform services as data.** When the core needs the platform, such as
+  reopening a document picked in an earlier run, it returns a request; the
+  shell performs it with its native API and answers with the result. The core
+  never calls into a shell or waits on one.
+- **Sessions survive the process.** The core saves the queue and position as
+  it plays, and a new process brings them back paused where they were, so
+  Android killing the app in the background loses nothing.
 - **Pinned libvlc.** libvlc 4 is not released yet, so `engine/` pins one
   prebuilt nightly per platform (by commit and checksum), and every pin must
   expose the same API.
@@ -89,7 +96,7 @@ cover every platform at once.
 
 ```
 engine/          libvlc pins and fetch script
-core/            Rust workspace: vlc-sys, player, presenters, ffi
+core/            Rust workspace: vlc-sys, platform, player, presenters, ffi
 shells/windows/  Win32 app
 shells/android/  Compose app
 ```

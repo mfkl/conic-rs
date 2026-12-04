@@ -1,17 +1,29 @@
 package org.videolan.conic
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import org.videolan.conic.core.PlatformRequest
 import org.videolan.conic.core.PlayerScreen
 import org.videolan.conic.core.PlayerSession
 import org.videolan.conic.core.ScreenObserver
 import org.videolan.conic.core.VideoSurfaces
 
-/** Holds the core's player session and its latest screen state. No logic. */
-class PlayerViewModel : ViewModel() {
+/**
+ * Holds the core's player session and its latest screen state, and performs
+ * the platform requests the core makes. No logic.
+ */
+class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _screen = MutableStateFlow<PlayerScreen?>(null)
     val screen: StateFlow<PlayerScreen?> = _screen
+
+    // Requests arrive on the player thread, possibly before `session` is set.
+    private val requests = Channel<PlatformRequest>(Channel.UNLIMITED)
 
     val session: PlayerSession
 
@@ -22,12 +34,24 @@ class PlayerViewModel : ViewModel() {
                 override fun onScreen(screen: PlayerScreen) {
                     _screen.value = screen
                 }
+
+                override fun onRequest(request: PlatformRequest) {
+                    requests.trySend(request)
+                }
             },
             emptyList(),
+            app.filesDir.path,
         )
+        val effects = PlatformEffects(app)
+        viewModelScope.launch(Dispatchers.IO) {
+            for (request in requests) {
+                session.resolve(request.id, effects.perform(request.effect))
+            }
+        }
     }
 
     override fun onCleared() {
+        requests.close()
         session.destroy()
     }
 }
