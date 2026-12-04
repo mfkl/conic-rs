@@ -226,7 +226,10 @@ fn a_restored_session_comes_back_paused_where_it_was() {
         last = m;
     }
     assert_eq!(last.status, Status::Paused);
-    let time = last.timepoint.expect("a timepoint").time_at(VlcClock.now_us());
+    let time = last
+        .timepoint
+        .expect("a timepoint")
+        .time_at(VlcClock.now_us());
     assert!(
         (2 * S - S / 4..=2 * S + S / 4).contains(&time),
         "paused at {time} us, restored at {} us",
