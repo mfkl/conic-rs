@@ -1,365 +1,126 @@
-//! The control bar over the bottom of the video, after Conic's: times over
-//! an edge-to-edge seek bar, then -10 s, previous, a round play/pause, next
-//! and +10 s in the middle, the title on the left and full screen on the
-//! right. Coordinates are DIPs; the layered surface scales them.
+//! The control bar over the bottom of the video, after Conic's and VLC 4's:
+//! the times over a seek bar from edge to edge; then the tracks on the
+//! left, the transport centered on the window (back 10 s, previous, a large
+//! play/pause, next, forward 10 s), and mute, volume and full screen on the
+//! right. When narrow, the volume slider goes first, then the 10 s skips.
 
-use player::Timepoint;
-use presenters::PlayerScreenState;
 use presenters::format::format_time;
-use presenters::labels;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush,
-    ID2D1RenderTarget,
-};
-use windows_numerics::Vector2;
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
-use crate::gfx::{self, Graphics, color, ellipse, pt, rect};
+use crate::gfx::{self, Graphics, rect};
+use crate::overlay::{self, FOREGROUND, Hit, Part, View, brush};
 
 /// The bar's height.
-pub const HEIGHT: f32 = 112.0;
-const MARGIN: f32 = 16.0;
-const TRACK_Y: f32 = 56.0;
+pub const HEIGHT: f32 = 128.0;
+const PAD: f32 = 24.0;
+const TIME_TOP: f32 = 20.0;
+const TIME_HEIGHT: f32 = 20.0;
+const TIME_WIDTH: f32 = 80.0;
+const SEEK_Y: f32 = 54.0;
 const SEEK_HIT: f32 = 10.0;
-const BUTTONS_Y: f32 = 88.0;
-const PLAY_RADIUS: f32 = 22.0;
-const BUTTON_RADIUS: f32 = 18.0;
-const GAP: f32 = 10.0;
-/// VLC orange, for the played part of the seek bar.
-const ACCENT: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 1.0,
-    g: 0.533,
-    b: 0.0,
-    a: 1.0,
-};
+const ROW_Y: f32 = 96.0;
+const BUTTON: f32 = 40.0;
+const ICON: f32 = 22.0;
+const PLAY: f32 = 52.0;
+const PLAY_ICON: f32 = 26.0;
+const GAP: f32 = 8.0;
+const SLIDER: f32 = 100.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part {
-    Seek,
-    Back,
-    Previous,
-    PlayPause,
-    Next,
-    Forward,
-    FullScreen,
-}
-
-/// What the bar shows besides the screen state.
-pub struct View<'a> {
-    pub state: &'a PlayerScreenState,
-    pub now_us: i64,
-    /// Seek bar drag in progress, as a position in [0, 1].
-    pub drag: Option<f32>,
-    pub hover: Option<Part>,
-    pub pressed: Option<Part>,
-    pub full_screen: bool,
-}
-
-impl View<'_> {
-    fn timepoint(&self) -> Option<&Timepoint> {
-        self.state.timepoint.as_ref()
-    }
-
-    /// Where the knob is, in [0, 1].
-    pub fn position(&self) -> f32 {
-        if let Some(drag) = self.drag {
-            return drag;
-        }
-        self.timepoint()
-            .and_then(|t| t.position_at(self.now_us))
-            .unwrap_or(0.0) as f32
-    }
-
-    /// The elapsed time shown, under the knob while dragging.
-    pub fn elapsed_us(&self) -> Option<i64> {
-        let t = self.timepoint()?;
-        Some(match self.drag {
-            Some(drag) if t.length_us > 0 => (drag as f64 * t.length_us as f64) as i64,
-            _ => t.time_at(self.now_us),
-        })
-    }
-
-    /// What decides a redraw while animating: the knob's pixel and the
-    /// second shown.
-    pub fn redraw_key(&self, width_px: i32) -> (i32, i64) {
-        (
-            (self.position() * width_px as f32).round() as i32,
-            self.elapsed_us().map_or(-1, |t| t / 1_000_000),
+/// The bar's parts for a bar `width` wide, left to right after the seek bar.
+pub fn hits(width: f32) -> Vec<Hit> {
+    let square = |part, left: f32, size: f32| {
+        Hit::new(
+            part,
+            rect(left, ROW_Y - size / 2.0, left + size, ROW_Y + size / 2.0),
         )
+    };
+    let mut hits = vec![Hit {
+        part: Part::Seek,
+        rect: rect(0.0, SEEK_Y - 2.0, width, SEEK_Y + 2.0),
+        area: rect(0.0, SEEK_Y - SEEK_HIT, width, SEEK_Y + SEEK_HIT),
+    }];
+
+    let left = PAD - GAP;
+    hits.push(square(Part::Tracks, left, BUTTON));
+    let left_end = left + BUTTON;
+
+    let center = width / 2.0;
+    let transport = PLAY / 2.0 + GAP + BUTTON;
+    let skip = GAP + BUTTON;
+    let full_screen = width - PAD + GAP - BUTTON;
+    let slider_left = full_screen - 16.0 - SLIDER;
+    let with_slider = center + transport + skip + GAP <= slider_left - 6.0 - BUTTON;
+    let mute = if with_slider {
+        slider_left - 6.0 - BUTTON
+    } else {
+        full_screen - BUTTON
+    };
+    let with_skips =
+        center - transport - skip - GAP >= left_end && center + transport + skip + GAP <= mute;
+
+    if with_skips {
+        hits.push(square(Part::SkipBack, center - transport - skip, BUTTON));
     }
-
-    fn enabled(&self, part: Part) -> bool {
-        let s = self.state;
-        match part {
-            Part::Seek | Part::Back | Part::Forward => s.can_seek,
-            Part::Previous => s.can_previous,
-            Part::Next => s.can_next,
-            Part::PlayPause => s.play_pause.enabled,
-            Part::FullScreen => true,
-        }
+    hits.push(square(Part::Previous, center - transport, BUTTON));
+    hits.push(square(Part::PlayPause, center - PLAY / 2.0, PLAY));
+    hits.push(square(Part::Next, center + PLAY / 2.0 + GAP, BUTTON));
+    if with_skips {
+        hits.push(square(Part::SkipForward, center + transport + GAP, BUTTON));
     }
-}
-
-const BUTTONS: [(Part, f32, f32); 5] = [
-    (
-        Part::Back,
-        -(PLAY_RADIUS + GAP * 2.0 + BUTTON_RADIUS * 3.0 + GAP),
-        BUTTON_RADIUS,
-    ),
-    (
-        Part::Previous,
-        -(PLAY_RADIUS + GAP + BUTTON_RADIUS),
-        BUTTON_RADIUS,
-    ),
-    (Part::PlayPause, 0.0, PLAY_RADIUS),
-    (Part::Next, PLAY_RADIUS + GAP + BUTTON_RADIUS, BUTTON_RADIUS),
-    (
-        Part::Forward,
-        PLAY_RADIUS + GAP * 2.0 + BUTTON_RADIUS * 3.0 + GAP,
-        BUTTON_RADIUS,
-    ),
-];
-
-/// The buttons' centers and radii for a bar `width` wide.
-fn buttons(width: f32) -> impl Iterator<Item = (Part, Vector2, f32)> {
-    let cx = width / 2.0;
-    BUTTONS
-        .iter()
-        .map(move |&(part, dx, r)| (part, pt(cx + dx, BUTTONS_Y), r))
-        .chain(std::iter::once((
-            Part::FullScreen,
-            pt(width - MARGIN - BUTTON_RADIUS, BUTTONS_Y),
-            BUTTON_RADIUS,
-        )))
-}
-
-/// The part under a point, in DIPs.
-pub fn hit(width: f32, x: f32, y: f32) -> Option<Part> {
-    if (y - TRACK_Y).abs() <= SEEK_HIT {
-        return Some(Part::Seek);
+    hits.push(square(Part::Mute, mute, BUTTON));
+    if with_slider {
+        let track = rect(slider_left, ROW_Y - 2.0, slider_left + SLIDER, ROW_Y + 2.0);
+        hits.push(Hit {
+            part: Part::Volume,
+            rect: track,
+            area: rect(
+                track.left - 6.0,
+                ROW_Y - 12.0,
+                track.right + 6.0,
+                ROW_Y + 12.0,
+            ),
+        });
     }
-    buttons(width).find_map(|(part, c, r)| {
-        let (dx, dy) = (x - c.x, y - c.y);
-        (dx * dx + dy * dy <= (r + 4.0) * (r + 4.0)).then_some(part)
-    })
-}
-
-/// A seek bar position in [0, 1] for a point `x`, in DIPs.
-pub fn seek_position(width: f32, x: f32) -> f32 {
-    (x / width).clamp(0.0, 1.0)
+    hits.push(square(Part::FullScreen, full_screen, BUTTON));
+    hits
 }
 
 pub fn draw(rt: &ID2D1RenderTarget, g: &Graphics, width: f32, view: &View) {
-    // SAFETY: Direct2D drawing between BeginDraw and EndDraw (the caller's).
-    unsafe {
-        // Shade so white controls read over any video.
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: color(0.0, 0.0, 0.0, 0.0),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.45,
-                color: color(0.0, 0.0, 0.0, 0.45),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: color(0.0, 0.0, 0.0, 0.8),
-            },
-        ];
-        if let Ok(collection) =
-            rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-        {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: pt(0.0, 0.0),
-                endPoint: pt(0.0, HEIGHT),
-            };
-            if let Ok(shade) = rt.CreateLinearGradientBrush(&props, None, &collection) {
-                rt.FillRectangle(&rect(0.0, 0.0, width, HEIGHT), &shade);
-            }
-        }
+    overlay::shade(rt, width, HEIGHT, 0.0, 0.8);
+    let Some(white) = brush(rt, FOREGROUND) else {
+        return;
+    };
 
-        let Ok(white) = rt.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None) else {
-            return;
-        };
-        let white: ID2D1Brush = white.into();
-        let brush = |c: D2D1_COLOR_F| -> Option<ID2D1Brush> {
-            rt.CreateSolidColorBrush(&c, None).ok().map(Into::into)
-        };
-
-        // Times over the seek bar.
+    // The times over the seek bar's ends.
+    if view.state.timepoint.is_some() {
         let elapsed = view.elapsed_us().map_or_else(String::new, format_time);
-        let top = TRACK_Y - 30.0;
+        let (top, bottom) = (TIME_TOP, TIME_TOP + TIME_HEIGHT);
         gfx::text(
             rt,
             &g.time_left,
             &elapsed,
-            rect(MARGIN, top, width / 2.0, top + 20.0),
+            rect(PAD, top, PAD + TIME_WIDTH, bottom),
             &white,
         );
-        let length = if view.state.timepoint.is_some() {
-            view.state.length_text.as_str()
-        } else {
-            ""
-        };
         gfx::text(
             rt,
             &g.time_right,
-            length,
-            rect(width / 2.0, top, width - MARGIN, top + 20.0),
+            &view.state.length_text,
+            rect(width - PAD - TIME_WIDTH, top, width - PAD, bottom),
             &white,
         );
+    }
 
-        // Seek bar, edge to edge.
-        let seek_active = view.drag.is_some() || view.hover == Some(Part::Seek);
-        let thickness = if seek_active { 6.0 } else { 4.0 };
-        let (t0, t1) = (TRACK_Y - thickness / 2.0, TRACK_Y + thickness / 2.0);
-        if let Some(track) = brush(color(1.0, 1.0, 1.0, 0.3)) {
-            rt.FillRectangle(&rect(0.0, t0, width, t1), &track);
-        }
-        let x = view.position() * width;
-        if let Some(accent) = brush(ACCENT) {
-            rt.FillRectangle(&rect(0.0, t0, x, t1), &accent);
-        }
-        if seek_active && view.state.can_seek {
-            rt.FillEllipse(&ellipse(pt(x, TRACK_Y), 8.0), &white);
-        }
-
-        // Title, left of the buttons.
-        let first = BUTTONS[0].1 + width / 2.0 - BUTTON_RADIUS - MARGIN;
-        if first > MARGIN + 40.0 {
-            gfx::text(
-                rt,
-                &g.title,
-                &view.state.title,
-                rect(MARGIN, BUTTONS_Y - 14.0, first, BUTTONS_Y + 14.0),
-                &white,
-            );
-        }
-
-        for (part, c, r) in buttons(width) {
-            let alpha = if view.enabled(part) { 1.0 } else { 0.35 };
-            let Some(fg) = brush(color(1.0, 1.0, 1.0, alpha)) else {
-                continue;
-            };
-            if part == Part::PlayPause {
-                let pressed = view.pressed == Some(part) && view.hover == Some(part);
-                let fill = if pressed { 0.8 } else { alpha };
-                if let Some(disc) = brush(color(1.0, 1.0, 1.0, fill)) {
-                    rt.FillEllipse(&ellipse(c, r), &disc);
-                }
-                if let Some(dark) = brush(color(0.0, 0.0, 0.0, 0.9)) {
-                    play_pause_icon(rt, g, c, view.state.play_pause.shows_pause, &dark);
-                }
-                continue;
+    for hit in hits(width) {
+        match hit.part {
+            Part::Seek => {
+                let can_seek = view.state.can_seek;
+                let value = if can_seek { view.position() } else { 0.0 };
+                overlay::slider(rt, view, &hit, value, can_seek, false);
             }
-            if view.hover == Some(part) && view.enabled(part) {
-                let a = if view.pressed == Some(part) {
-                    0.3
-                } else {
-                    0.15
-                };
-                if let Some(halo) = brush(color(1.0, 1.0, 1.0, a)) {
-                    rt.FillEllipse(&ellipse(c, r), &halo);
-                }
-            }
-            match part {
-                Part::Back | Part::Forward => skip_icon(rt, g, c, part == Part::Forward, &fg),
-                Part::Previous | Part::Next => step_icon(rt, g, c, part == Part::Next, &fg),
-                Part::FullScreen => full_screen_icon(rt, c, view.full_screen, &fg),
-                Part::PlayPause | Part::Seek => {}
-            }
-        }
-    }
-}
-
-fn play_pause_icon(rt: &ID2D1RenderTarget, g: &Graphics, c: Vector2, pause: bool, b: &ID2D1Brush) {
-    if pause {
-        // SAFETY: drawing inside BeginDraw/EndDraw.
-        unsafe {
-            rt.FillRectangle(&rect(c.x - 6.0, c.y - 7.5, c.x - 2.0, c.y + 7.5), b);
-            rt.FillRectangle(&rect(c.x + 2.0, c.y - 7.5, c.x + 6.0, c.y + 7.5), b);
-        }
-    } else {
-        let _ = gfx::fill_polygon(
-            rt,
-            &g.d2d,
-            &[
-                pt(c.x - 5.0, c.y - 8.5),
-                pt(c.x + 8.5, c.y),
-                pt(c.x - 5.0, c.y + 8.5),
-            ],
-            b,
-        );
-    }
-}
-
-fn step_icon(rt: &ID2D1RenderTarget, g: &Graphics, c: Vector2, next: bool, b: &ID2D1Brush) {
-    let d = if next { 1.0 } else { -1.0 };
-    let _ = gfx::fill_polygon(
-        rt,
-        &g.d2d,
-        &[
-            pt(c.x - 5.0 * d, c.y - 7.0),
-            pt(c.x + 4.0 * d, c.y),
-            pt(c.x - 5.0 * d, c.y + 7.0),
-        ],
-        b,
-    );
-    let bar_x = c.x + 5.0 * d;
-    // SAFETY: drawing inside BeginDraw/EndDraw.
-    unsafe {
-        rt.FillRectangle(
-            &rect(
-                bar_x.min(bar_x + 2.0 * d),
-                c.y - 7.0,
-                bar_x.max(bar_x + 2.0 * d),
-                c.y + 7.0,
-            ),
-            b,
-        );
-    }
-}
-
-/// A circular arrow around "10", turning back or forward.
-fn skip_icon(rt: &ID2D1RenderTarget, g: &Graphics, c: Vector2, forward: bool, b: &ID2D1Brush) {
-    // SAFETY: drawing inside BeginDraw/EndDraw.
-    unsafe {
-        rt.DrawEllipse(&ellipse(c, 9.5), b, 1.6, None);
-    }
-    let d = if forward { 1.0 } else { -1.0 };
-    let tip = pt(c.x + 3.5 * d, c.y - 9.5);
-    let _ = gfx::fill_polygon(
-        rt,
-        &g.d2d,
-        &[
-            pt(tip.x - 4.0 * d, tip.y - 4.0),
-            pt(tip.x + 1.0 * d, tip.y),
-            pt(tip.x - 4.0 * d, tip.y + 4.0),
-        ],
-        b,
-    );
-    gfx::text(
-        rt,
-        &g.badge,
-        labels::SKIP_SECONDS,
-        rect(c.x - 9.0, c.y - 7.0, c.x + 9.0, c.y + 7.0),
-        b,
-    );
-}
-
-/// Four corners pointing out, or in while in full screen.
-fn full_screen_icon(rt: &ID2D1RenderTarget, c: Vector2, inside: bool, b: &ID2D1Brush) {
-    let (o, l) = (8.0, 4.5);
-    for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        // Out: the corner sits outside and its arms point in. In: the
-        // corner sits inside and its arms point out.
-        let (reach, arm) = if inside { (o - l, l) } else { (o, -l) };
-        let corner = pt(c.x + reach * sx, c.y + reach * sy);
-        // SAFETY: drawing inside BeginDraw/EndDraw.
-        unsafe {
-            rt.DrawLine(corner, pt(corner.x + arm * sx, corner.y), b, 1.8, None);
-            rt.DrawLine(corner, pt(corner.x, corner.y + arm * sy), b, 1.8, None);
+            Part::Volume => overlay::slider(rt, view, &hit, view.volume_level(), true, true),
+            Part::PlayPause => overlay::play_button(rt, g, view, &hit, PLAY_ICON),
+            _ => overlay::button(rt, g, view, &hit, ICON),
         }
     }
 }
@@ -367,46 +128,72 @@ fn full_screen_icon(rt: &ID2D1RenderTarget, c: Vector2, inside: bool, b: &ID2D1B
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::{hit_at, slider_value};
 
-    const W: f32 = 800.0;
-
-    #[test]
-    fn the_seek_row_spans_the_whole_width() {
-        assert_eq!(hit(W, 0.0, TRACK_Y), Some(Part::Seek));
-        assert_eq!(hit(W, W - 1.0, TRACK_Y + SEEK_HIT), Some(Part::Seek));
-        assert_eq!(seek_position(W, W / 4.0), 0.25);
-        assert_eq!(seek_position(W, -10.0), 0.0);
-        assert_eq!(seek_position(W, W + 10.0), 1.0);
+    fn order(hits: &[Hit]) -> Vec<Part> {
+        hits.iter().map(|h| h.part).collect()
     }
 
     #[test]
-    fn every_button_is_hit_at_its_center_and_left_to_right() {
-        let all: Vec<_> = buttons(W).collect();
-        let order: Vec<Part> = all.iter().map(|b| b.0).collect();
+    fn wide_bars_have_every_control_left_to_right() {
+        let hits = hits(1280.0);
         assert_eq!(
-            order,
+            order(&hits),
             [
-                Part::Back,
+                Part::Seek,
+                Part::Tracks,
+                Part::SkipBack,
                 Part::Previous,
                 Part::PlayPause,
                 Part::Next,
-                Part::Forward,
-                Part::FullScreen
+                Part::SkipForward,
+                Part::Mute,
+                Part::Volume,
+                Part::FullScreen,
             ]
         );
-        assert_eq!(all[2].1.x, W / 2.0);
-        for &(part, c, _) in &all {
-            assert_eq!(hit(W, c.x, c.y), Some(part));
+        for pair in hits[1..].windows(2) {
+            assert!(
+                pair[0].rect.right <= pair[1].rect.left,
+                "{:?} overlaps {:?}",
+                pair[0].part,
+                pair[1].part
+            );
         }
-        assert_eq!(hit(W, MARGIN, BUTTONS_Y), None);
     }
 
     #[test]
-    fn buttons_do_not_overlap() {
-        let all: Vec<_> = buttons(W).collect();
-        for pair in all.windows(2) {
-            let ((a, ca, ra), (b, cb, rb)) = (pair[0], pair[1]);
-            assert!(cb.x - ca.x >= ra + rb, "{a:?} overlaps {b:?}");
+    fn play_is_centered_on_the_window() {
+        for width in [480.0, 800.0, 1920.0] {
+            let hits = hits(width);
+            let play = hits.iter().find(|h| h.part == Part::PlayPause).unwrap();
+            assert_eq!(play.center().0, width / 2.0);
         }
+    }
+
+    #[test]
+    fn narrow_bars_drop_the_volume_slider_then_the_skips() {
+        let medium = order(&hits(560.0));
+        assert!(!medium.contains(&Part::Volume));
+        assert!(medium.contains(&Part::SkipBack));
+        let narrow = order(&hits(400.0));
+        assert!(!narrow.contains(&Part::SkipBack) && !narrow.contains(&Part::SkipForward));
+        assert!(narrow.contains(&Part::Mute) && narrow.contains(&Part::FullScreen));
+    }
+
+    #[test]
+    fn every_part_is_hit_at_its_center_and_the_seek_row_spans_the_width() {
+        let hits = hits(1280.0);
+        for h in &hits {
+            let (x, y) = h.center();
+            assert_eq!(hit_at(&hits, x, y), Some(h.part));
+        }
+        assert_eq!(
+            hit_at(&hits, 0.0, SEEK_Y + SEEK_HIT - 1.0),
+            Some(Part::Seek)
+        );
+        assert_eq!(slider_value(&hits, Part::Seek, 320.0), 0.25);
+        assert_eq!(slider_value(&hits, Part::Seek, -10.0), 0.0);
+        assert_eq!(hit_at(&hits, 640.0, 2.0), None);
     }
 }

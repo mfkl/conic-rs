@@ -310,6 +310,12 @@ pub fn present(model: &PlayerModel) -> PlayerScreenState {
     }
 }
 
+/// The volume a slider fill of `level` (0 to 1) stands for, in percent:
+/// the inverse of [`VolumeState::level`], for a volume slider's drag.
+pub fn volume_percent(level: f32) -> u32 {
+    (level.clamp(0.0, 1.0) * player::MAX_VOLUME as f32).round() as u32
+}
+
 fn volume(model: &PlayerModel) -> VolumeState {
     let percent = model.volume;
     VolumeState {

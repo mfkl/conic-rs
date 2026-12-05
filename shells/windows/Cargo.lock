@@ -6,11 +6,16 @@ version = 4
 name = "conic-windows"
 version = "0.1.0"
 dependencies = [
+ "icons",
  "player",
  "presenters",
  "windows",
  "windows-numerics",
 ]
+
+[[package]]
+name = "icons"
+version = "0.1.0"
 
 [[package]]
 name = "itoa"

@@ -1,7 +1,8 @@
 //! The player window: a main window with the standard frame, a black child
-//! window libvlc renders into, and the control bar as an owned layered
-//! popup over the bottom of the video. Opening a folder shows its media in
-//! a list view instead ([`crate::list`]); Esc goes back to it.
+//! window libvlc renders into, and two overlays as owned layered popups over
+//! the video: the title, back and overflow menu at the top ([`crate::top`]),
+//! the control bar at the bottom ([`crate::bar`]). Opening a folder shows
+//! its media in a list view instead ([`crate::list`]); Esc goes back to it.
 //!
 //! The presenter's callback runs on the player thread: it stores the latest
 //! screen state and posts a message, so this thread only ever reads the
@@ -22,12 +23,13 @@ use presenters::desktop::{
 use presenters::{ChromeInput, ChromeVisibility};
 use presenters::{
     FolderPresenter, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
+    volume_percent,
 };
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateFontW,
     DEFAULT_CHARSET, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint,
-    FF_SWISS, FW_NORMAL, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect,
+    FF_SWISS, FW_NORMAL, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HFONT, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     PtInRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, VARIABLE_PITCH,
 };
@@ -35,11 +37,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP, LVN_ITEMACTIVATE, LVN_KEYDOWN, NMHDR, NMITEMACTIVATE,
-    NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVKEYDOWN,
+    NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVKEYDOWN, WC_BUTTON,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_MENU, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -50,10 +53,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use crate::bar::{self, Part, View};
+use crate::bar;
 use crate::gfx::Graphics;
 use crate::layered::LayeredSurface;
 use crate::list::FolderList;
+use crate::overlay::{self, Drag, Hit, Part, View};
+use crate::top;
 use crate::win;
 
 const WM_PLAYER_STATE: u32 = WM_APP + 1;
@@ -68,6 +73,9 @@ const ID_OPEN: usize = 100;
 const ID_FULL_SCREEN: usize = 101;
 const ID_OPEN_FOLDER: usize = 102;
 const ID_BACK: usize = 103;
+/// The open button in the empty video area.
+const ID_OPEN_BUTTON: usize = 104;
+const BN_CLICKED: u32 = 0;
 /// Thumbnails are made this big and scaled to the list's size.
 const THUMBNAIL_SIZE: (u32, u32) = (256, 144);
 const ID_AUDIO: usize = 1000;
@@ -92,13 +100,26 @@ pub struct Options {
     pub vlc_args: Vec<String>,
 }
 
+/// Which overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Top,
+    Bottom,
+}
+
+/// An overlay's window and what its pointer is doing.
+struct Overlay {
+    hwnd: HWND,
+    surface: RefCell<LayeredSurface>,
+    ui: RefCell<OverlayUi>,
+}
+
 #[derive(Default)]
-struct BarUi {
+struct OverlayUi {
     hover: Option<Part>,
     pressed: Option<Part>,
-    drag: Option<f32>,
     tracking_leave: bool,
-    shown: bool,
+    /// In screen pixels.
     bounds: RECT,
     drawn: Option<(i32, i64)>,
 }
@@ -113,14 +134,19 @@ struct Smoke {
 struct App {
     main: HWND,
     video: HWND,
-    bar: HWND,
+    open_button: HWND,
+    top: Overlay,
+    bar: Overlay,
     gfx: Graphics,
-    surface: RefCell<LayeredSurface>,
     presenter: RefCell<Option<PlayerPresenter>>,
     inbox: Arc<Mutex<Option<PlayerScreenState>>>,
     state: RefCell<Option<PlayerScreenState>>,
     chrome: RefCell<ChromeVisibility>,
-    ui: RefCell<BarUi>,
+    /// Both overlays show and hide together.
+    chrome_shown: Cell<bool>,
+    /// A slider drag on the control bar.
+    drag: Cell<Option<Drag>>,
+    open_font: Cell<HFONT>,
     restore: RefCell<Option<(isize, WINDOWPLACEMENT)>>,
     full_screen: Cell<bool>,
     last_cursor: Cell<POINT>,
@@ -148,7 +174,12 @@ pub fn run(options: Options) -> Result<i32> {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         register(instance, w!("ConicMain"), main_proc, CS_DBLCLKS)?;
         register(instance, w!("ConicVideo"), video_proc, WNDCLASS_STYLES(0))?;
-        register(instance, w!("ConicBar"), bar_proc, WNDCLASS_STYLES(0))?;
+        register(
+            instance,
+            w!("ConicOverlay"),
+            overlay_proc,
+            WNDCLASS_STYLES(0),
+        )?;
 
         let px = |dip: i32| dip * win::system_dpi() as i32 / 96;
         let main = CreateWindowExW(
@@ -181,33 +212,69 @@ pub fn run(options: Options) -> Result<i32> {
             Some(instance),
             None,
         )?;
-        let bar = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("ConicBar"),
-            PCWSTR::null(),
-            WS_POPUP,
+        let overlay = || -> Result<Overlay> {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("ConicOverlay"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(main),
+                None,
+                Some(instance),
+                None,
+            )?;
+            Ok(Overlay {
+                hwnd,
+                surface: RefCell::default(),
+                ui: RefCell::default(),
+            })
+        };
+        let (top, bar) = (overlay()?, overlay()?);
+        // Above the video (a sibling that clips it), shown while nothing is
+        // loaded.
+        let open_button = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            WC_BUTTON,
+            &HSTRING::from(labels::OPEN_BUTTON),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
             0,
             0,
             0,
             0,
             Some(main),
-            None,
+            Some(HMENU(ID_OPEN_BUTTON as _)),
             Some(instance),
             None,
         )?;
+        let _ = SetWindowPos(
+            open_button,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
 
         let list = FolderList::new(main, instance, win::dpi_of(main))?;
         let app = Rc::new(App {
             main,
             video,
+            open_button,
+            top,
             bar,
             gfx: Graphics::new()?,
-            surface: RefCell::default(),
             presenter: RefCell::new(None),
             inbox: Arc::default(),
             state: RefCell::new(None),
             chrome: RefCell::default(),
-            ui: RefCell::default(),
+            chrome_shown: Cell::new(false),
+            drag: Cell::new(None),
+            open_font: Cell::new(HFONT::default()),
             restore: RefCell::new(None),
             full_screen: Cell::new(false),
             last_cursor: Cell::new(POINT::default()),
@@ -260,6 +327,7 @@ pub fn run(options: Options) -> Result<i32> {
         }
 
         DragAcceptFiles(main, true);
+        app.set_open_font();
         app.layout();
         let _ = ShowWindow(main, SW_SHOW);
         SetTimer(Some(main), TIMER_CHROME, CHROME_PERIOD_MS, None);
@@ -360,32 +428,36 @@ unsafe extern "system" fn video_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe extern "system" fn bar_proc(
+unsafe extern "system" fn overlay_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
     if let Some(app) = app()
-        && hwnd == app.bar
+        && let Some(side) = app.side_of(hwnd)
     {
         let (x, y) = (win::x_of(lparam), win::y_of(lparam));
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_MOUSEMOVE => {
-                app.bar_move(x, y);
+                app.overlay_move(side, x, y);
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
-                app.bar_down(x, y);
+                app.overlay_down(side, x, y);
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
-                app.bar_up(x, y);
+                app.overlay_up(side, x, y);
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
-                app.bar_leave();
+                app.overlay_leave(side);
+                return LRESULT(0);
+            }
+            WM_CONTEXTMENU => {
+                app.show_menu(lparam);
                 return LRESULT(0);
             }
             _ => {}
@@ -464,7 +536,7 @@ impl App {
     fn on_main(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_SIZE => self.layout(),
-            WM_MOVE => self.place_bar(),
+            WM_MOVE => self.place_overlays(),
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_PLAYER_STATE => {
                 let state = self.inbox.lock().unwrap().take();
@@ -474,6 +546,11 @@ impl App {
             }
             WM_THUMBNAILS => self.on_thumbnails(),
             WM_NOTIFY => return self.on_notify(lparam),
+            WM_COMMAND
+                if wparam.0 & 0xffff == ID_OPEN_BUTTON && (wparam.0 >> 16) as u32 == BN_CLICKED =>
+            {
+                self.open_dialog();
+            }
             WM_SETFOCUS if self.nav.borrow().screen() == Screen::Folder => {
                 // SAFETY: our own window.
                 unsafe {
@@ -511,12 +588,21 @@ impl App {
                     .map(|f| f.state().clone())
                     .unwrap_or_default();
                 self.list.set_dpi(win::dpi_of(self.main), &state);
+                self.set_open_font();
+                self.layout();
             }
             WM_DESTROY => {
                 // Stop the player (and libvlc's video output) while the
                 // video window still exists, and the thumbnailer's threads.
                 self.presenter.borrow_mut().take();
                 self.folder.borrow_mut().take();
+                let font = self.open_font.take();
+                if !font.is_invalid() {
+                    // SAFETY: the font is ours; its button is being destroyed.
+                    unsafe {
+                        let _ = DeleteObject(font.into());
+                    }
+                }
                 // SAFETY: no preconditions.
                 unsafe { PostQuitMessage(0) };
             }
@@ -541,14 +627,16 @@ impl App {
                 let _ = InvalidateRect(Some(self.video), None, true);
             }
         }
+        self.show_open_button();
         let now = now_us();
         self.update_chrome(now);
-        self.render_bar();
+        self.render(Side::Top);
+        self.render(Side::Bottom);
         self.smoke_tick(now);
     }
 
-    /// The video, or the list, fills the client area; the bar follows its
-    /// bottom.
+    /// The video, or the list, fills the client area; the overlays follow
+    /// its top and bottom, the open button its middle.
     fn layout(&self) {
         let mut rc = RECT::default();
         // SAFETY: our own windows.
@@ -556,95 +644,204 @@ impl App {
             let _ = GetClientRect(self.main, &mut rc);
             let _ = MoveWindow(self.video, 0, 0, rc.right, rc.bottom, true);
             let _ = MoveWindow(self.list.hwnd, 0, 0, rc.right, rc.bottom, true);
+            let px = |dip: f32| (dip * self.dpi() / 96.0).round() as i32;
+            let (w, h) = (px(160.0), px(32.0));
+            let _ = MoveWindow(
+                self.open_button,
+                (rc.right - w) / 2,
+                rc.bottom / 2 + px(28.0),
+                w,
+                h,
+                true,
+            );
         }
         self.list.fit_columns();
-        self.place_bar();
+        self.place_overlays();
     }
 
-    fn place_bar(&self) {
+    /// The open button's font: the system's message font at our DPI.
+    fn set_open_font(&self) {
+        // SAFETY: our own button; the old font is no longer used once the
+        // new one is set.
+        unsafe {
+            let font = CreateFontW(
+                -(9 * win::dpi_of(self.main) as i32 / 72),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (VARIABLE_PITCH.0 | FF_SWISS.0) as u32,
+                w!("Segoe UI"),
+            );
+            SendMessageW(
+                self.open_button,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            let old = self.open_font.replace(font);
+            if !old.is_invalid() {
+                let _ = DeleteObject(old.into());
+            }
+        }
+    }
+
+    /// The core says when the empty video area offers to open a file.
+    fn show_open_button(&self) {
+        let shown = self.on_player()
+            && self
+                .state
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| labels::open_action(s).is_some());
+        // SAFETY: our own window.
+        unsafe {
+            let was = IsWindowVisible(self.open_button).as_bool();
+            if shown != was {
+                let _ = ShowWindow(self.open_button, if shown { SW_SHOW } else { SW_HIDE });
+                if !shown && GetFocus() == self.open_button {
+                    let _ = SetFocus(Some(self.main));
+                }
+            }
+        }
+    }
+
+    fn overlay(&self, side: Side) -> &Overlay {
+        match side {
+            Side::Top => &self.top,
+            Side::Bottom => &self.bar,
+        }
+    }
+
+    fn side_of(&self, hwnd: HWND) -> Option<Side> {
+        [Side::Top, Side::Bottom]
+            .into_iter()
+            .find(|&side| self.overlay(side).hwnd == hwnd)
+    }
+
+    /// The overlays over the top and bottom of the client area, in screen
+    /// pixels.
+    fn place_overlays(&self) {
         // SAFETY: our own windows.
         unsafe {
             if IsIconic(self.main).as_bool() || !IsWindowVisible(self.main).as_bool() {
-                let _ = ShowWindow(self.bar, SW_HIDE);
+                self.hide_overlays();
                 return;
             }
             let mut rc = RECT::default();
             let _ = GetClientRect(self.main, &mut rc);
             let mut origin = POINT::default();
             let _ = ClientToScreen(self.main, &mut origin);
-            let h = (bar::HEIGHT * self.dpi() / 96.0).round() as i32;
-            let bounds = RECT {
-                left: origin.x,
-                top: origin.y + rc.bottom - h.min(rc.bottom),
-                right: origin.x + rc.right,
-                bottom: origin.y + rc.bottom,
-            };
-            let shown = {
-                let mut ui = self.ui.borrow_mut();
-                ui.bounds = bounds;
+            let px = |dip: f32| ((dip * self.dpi() / 96.0).round() as i32).min(rc.bottom);
+            let (top_h, bar_h) = (px(top::HEIGHT), px(bar::HEIGHT));
+            let place = |side: Side, top: i32, bottom: i32| {
+                let mut ui = self.overlay(side).ui.borrow_mut();
+                ui.bounds = RECT {
+                    left: origin.x,
+                    top: origin.y + top,
+                    right: origin.x + rc.right,
+                    bottom: origin.y + bottom,
+                };
                 ui.drawn = None;
-                ui.shown
             };
-            if shown {
-                self.render_bar();
-                let _ = ShowWindow(self.bar, SW_SHOWNOACTIVATE);
+            place(Side::Top, 0, top_h);
+            place(Side::Bottom, rc.bottom - bar_h, rc.bottom);
+            if self.chrome_shown.get() {
+                for side in [Side::Top, Side::Bottom] {
+                    self.render(side);
+                    let _ = ShowWindow(self.overlay(side).hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
     }
 
-    fn view_parts(&self) -> (RECT, Option<f32>, Option<Part>, Option<Part>, bool) {
-        let ui = self.ui.borrow();
-        (ui.bounds, ui.drag, ui.hover, ui.pressed, ui.shown)
+    fn hide_overlays(&self) {
+        for side in [Side::Top, Side::Bottom] {
+            // SAFETY: our own window.
+            unsafe {
+                let _ = ShowWindow(self.overlay(side).hwnd, SW_HIDE);
+            }
+        }
     }
 
-    fn render_bar(&self) {
-        let (bounds, drag, hover, pressed, shown) = self.view_parts();
-        if !shown {
-            return;
+    /// An overlay's width in DIPs, and the DIPs per pixel scale.
+    fn overlay_width(&self, side: Side) -> (f32, f32) {
+        let s = self.dpi() / 96.0;
+        let bounds = self.overlay(side).ui.borrow().bounds;
+        ((bounds.right - bounds.left) as f32 / s, s)
+    }
+
+    /// An overlay's parts where they are now.
+    fn hits(&self, side: Side) -> Vec<Hit> {
+        let (width, _) = self.overlay_width(side);
+        match side {
+            Side::Top => top::hits(width, self.nav.borrow().can_go_back()),
+            Side::Bottom => bar::hits(width),
         }
-        let state = self.state.borrow();
-        let Some(state) = state.as_ref() else {
-            return;
+    }
+
+    /// Run `f` with what an overlay draws from, if there is a state.
+    fn with_view<R>(&self, side: Side, f: impl FnOnce(&View) -> R) -> Option<R> {
+        let (hover, pressed) = {
+            let ui = self.overlay(side).ui.borrow();
+            (ui.hover, ui.pressed)
         };
-        let dpi = self.dpi();
-        let width = (bounds.right - bounds.left) as f32 * 96.0 / dpi;
+        let state = self.state.borrow();
         let view = View {
-            state,
+            state: state.as_ref()?,
             now_us: now_us(),
-            drag,
+            drag: self.drag.get(),
             hover,
             pressed,
             full_screen: self.full_screen.get(),
+            can_go_back: self.nav.borrow().can_go_back(),
         };
-        let key = view.redraw_key(bounds.right - bounds.left);
-        let _ = self
-            .surface
-            .borrow_mut()
-            .present(&self.gfx.d2d, self.bar, bounds, dpi, |rt| {
-                bar::draw(rt, &self.gfx, width, &view)
-            });
-        self.ui.borrow_mut().drawn = Some(key);
+        Some(f(&view))
     }
 
-    fn show_bar(&self, visible: bool) {
-        {
-            let mut ui = self.ui.borrow_mut();
-            if ui.shown == visible {
-                return;
-            }
-            ui.shown = visible;
-            if !visible {
+    fn render(&self, side: Side) {
+        if !self.chrome_shown.get() {
+            return;
+        }
+        let o = self.overlay(side);
+        let bounds = o.ui.borrow().bounds;
+        let dpi = self.dpi();
+        let (width, _) = self.overlay_width(side);
+        let key = self.with_view(side, |view| {
+            let _ = o
+                .surface
+                .borrow_mut()
+                .present(&self.gfx.d2d, o.hwnd, bounds, dpi, |rt| match side {
+                    Side::Top => top::draw(rt, &self.gfx, width, view),
+                    Side::Bottom => bar::draw(rt, &self.gfx, width, view),
+                });
+            view.redraw_key(bounds.right - bounds.left)
+        });
+        if key.is_some() {
+            o.ui.borrow_mut().drawn = key;
+        }
+    }
+
+    fn show_chrome(&self, visible: bool) {
+        if self.chrome_shown.replace(visible) == visible {
+            return;
+        }
+        if visible {
+            self.place_overlays();
+        } else {
+            for side in [Side::Top, Side::Bottom] {
+                let mut ui = self.overlay(side).ui.borrow_mut();
                 ui.hover = None;
                 ui.pressed = None;
             }
-        }
-        if visible {
-            self.place_bar();
-        } else {
-            // SAFETY: our own window.
-            unsafe {
-                let _ = ShowWindow(self.bar, SW_HIDE);
-            }
+            self.hide_overlays();
         }
     }
 
@@ -661,7 +858,7 @@ impl App {
         // SAFETY: plain queries.
         unsafe {
             let w = WindowFromPoint(p);
-            w == self.main || w == self.bar || GetAncestor(w, GA_ROOT) == self.main
+            w == self.main || self.side_of(w).is_some() || GetAncestor(w, GA_ROOT) == self.main
         }
     }
 
@@ -680,7 +877,7 @@ impl App {
 
     fn update_chrome(&self, now: i64) {
         if !self.on_player() {
-            self.show_bar(false);
+            self.show_chrome(false);
             if self.animating.replace(false) {
                 // SAFETY: our own window's timer.
                 unsafe {
@@ -691,17 +888,15 @@ impl App {
         }
         let p = self.cursor();
         let status = self.status();
-        let (over_bar, dragging) = {
-            let ui = self.ui.borrow();
-            // SAFETY: plain query.
-            (
-                ui.shown && unsafe { PtInRect(&ui.bounds, p) }.as_bool(),
-                ui.drag.is_some(),
-            )
-        };
+        let dragging = self.drag.get().is_some();
+        let over_chrome = self.chrome_shown.get()
+            && [Side::Top, Side::Bottom].into_iter().any(|side| {
+                // SAFETY: plain query.
+                unsafe { PtInRect(&self.overlay(side).ui.borrow().bounds, p) }.as_bool()
+            });
         let input = ChromeInput {
             status,
-            pointer_over_chrome: over_bar,
+            pointer_over_chrome: over_chrome,
             interacting: dragging || self.menu_open.get(),
         };
         let (visible, hide_pointer) = {
@@ -709,7 +904,7 @@ impl App {
             let visible = chrome.update(now, input);
             (visible, chrome.hides_pointer())
         };
-        self.show_bar(visible);
+        self.show_chrome(visible);
         if hide_pointer && self.cursor_over_window(p) {
             // SAFETY: no preconditions; the pointer comes back on the next
             // move, which also shows the chrome.
@@ -728,29 +923,19 @@ impl App {
         }
     }
 
-    /// Redraw only when the knob's pixel or the second shown changes.
+    /// Redraw the bar only when the knob's pixel or the second shown
+    /// changes.
     fn tick_animate(&self) {
-        let (bounds, drag, _, _, shown) = self.view_parts();
-        if !shown {
+        if !self.chrome_shown.get() {
             return;
         }
-        let key = {
-            let state = self.state.borrow();
-            let Some(state) = state.as_ref() else {
-                return;
-            };
-            View {
-                state,
-                now_us: now_us(),
-                drag,
-                hover: None,
-                pressed: None,
-                full_screen: false,
-            }
-            .redraw_key(bounds.right - bounds.left)
+        let width_px = {
+            let b = self.bar.ui.borrow().bounds;
+            b.right - b.left
         };
-        if self.ui.borrow().drawn != Some(key) {
-            self.render_bar();
+        let key = self.with_view(Side::Bottom, |view| view.redraw_key(width_px));
+        if key.is_some() && self.bar.ui.borrow().drawn != key {
+            self.render(Side::Bottom);
         }
     }
 
@@ -796,45 +981,81 @@ impl App {
         true
     }
 
-    fn act(&self, part: Part) {
-        let state = self.state.borrow().clone();
-        let Some(state) = state else {
+    /// A click on an overlay's button.
+    fn act(&self, side: Side, part: Part) {
+        if self.with_view(side, |view| view.enabled(part)) != Some(true) {
             return;
-        };
+        }
         match part {
-            Part::Back if state.can_seek => self.send(PlayerIntent::Skip { forward: false }),
-            Part::Forward if state.can_seek => self.send(PlayerIntent::Skip { forward: true }),
-            Part::Previous if state.can_previous => self.send(PlayerIntent::Previous),
-            Part::Next if state.can_next => self.send(PlayerIntent::Next),
-            Part::PlayPause if state.play_pause.enabled => self.send(PlayerIntent::PlayPause),
+            Part::Back => self.back(),
+            Part::More => {
+                let r = self.part_on_screen(side, part);
+                self.menu_at(r.right, r.bottom, TPM_RIGHTALIGN | TPM_TOPALIGN);
+            }
+            Part::Tracks => {
+                let r = self.part_on_screen(side, part);
+                self.tracks_menu(r.left, r.top);
+            }
+            Part::SkipBack => self.send(PlayerIntent::Skip { forward: false }),
+            Part::SkipForward => self.send(PlayerIntent::Skip { forward: true }),
+            Part::Previous => self.send(PlayerIntent::Previous),
+            Part::Next => self.send(PlayerIntent::Next),
+            Part::PlayPause => self.send(PlayerIntent::PlayPause),
+            Part::Mute => self.send(PlayerIntent::ToggleMute),
             Part::FullScreen => self.toggle_full_screen(),
-            _ => {}
+            Part::Seek | Part::Volume => {}
         }
     }
 
-    fn bar_scale(&self) -> (f32, f32) {
-        let s = self.dpi() / 96.0;
-        let bounds = self.ui.borrow().bounds;
-        (s, (bounds.right - bounds.left) as f32 / s)
+    /// Where a part is drawn, in screen pixels.
+    fn part_on_screen(&self, side: Side, part: Part) -> RECT {
+        let (_, s) = self.overlay_width(side);
+        let bounds = self.overlay(side).ui.borrow().bounds;
+        let Some(hit) = self.hits(side).into_iter().find(|h| h.part == part) else {
+            return bounds;
+        };
+        let px = |dip: f32| (dip * s).round() as i32;
+        RECT {
+            left: bounds.left + px(hit.rect.left),
+            top: bounds.top + px(hit.rect.top),
+            right: bounds.left + px(hit.rect.right),
+            bottom: bounds.top + px(hit.rect.bottom),
+        }
     }
 
-    fn bar_move(&self, x: i32, y: i32) {
-        self.chrome.borrow_mut().activity(now_us());
-        let (s, width) = self.bar_scale();
-        let (x, y) = (x as f32 / s, y as f32 / s);
-        let track = {
-            let mut ui = self.ui.borrow_mut();
-            if ui.drag.is_some() {
-                ui.drag = Some(bar::seek_position(width, x));
+    /// Follow a slider drag to `x` (DIPs); the volume changes as it goes,
+    /// the seek waits for the release.
+    fn drag_to(&self, hits: &[Hit], x: f32) {
+        let drag = match self.drag.get() {
+            Some(Drag::Seek(_)) => Drag::Seek(overlay::slider_value(hits, Part::Seek, x)),
+            Some(Drag::Volume(_)) => {
+                let level = overlay::slider_value(hits, Part::Volume, x);
+                self.send(PlayerIntent::SetVolume {
+                    percent: volume_percent(level),
+                });
+                Drag::Volume(level)
             }
-            ui.hover = bar::hit(width, x, y);
+            None => return,
+        };
+        self.drag.set(Some(drag));
+    }
+
+    fn overlay_move(&self, side: Side, x: i32, y: i32) {
+        self.chrome.borrow_mut().activity(now_us());
+        let (_, s) = self.overlay_width(side);
+        let (x, y) = (x as f32 / s, y as f32 / s);
+        let hits = self.hits(side);
+        self.drag_to(&hits, x);
+        let track = {
+            let mut ui = self.overlay(side).ui.borrow_mut();
+            ui.hover = overlay::hit_at(&hits, x, y);
             !std::mem::replace(&mut ui.tracking_leave, true)
         };
         if track {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
-                hwndTrack: self.bar,
+                hwndTrack: self.overlay(side).hwnd,
                 dwHoverTime: 0,
             };
             // SAFETY: valid struct for our own window.
@@ -842,38 +1063,42 @@ impl App {
                 let _ = TrackMouseEvent(&mut tme);
             }
         }
-        self.render_bar();
+        self.render(side);
     }
 
-    fn bar_down(&self, x: i32, y: i32) {
-        let (s, width) = self.bar_scale();
+    fn overlay_down(&self, side: Side, x: i32, y: i32) {
+        let (_, s) = self.overlay_width(side);
         let (x, y) = (x as f32 / s, y as f32 / s);
-        let can_seek = self.state.borrow().as_ref().is_some_and(|s| s.can_seek);
+        let hits = self.hits(side);
+        let part = overlay::hit_at(&hits, x, y);
+        let enabled = part.is_some_and(|p| self.with_view(side, |v| v.enabled(p)) == Some(true));
         // SAFETY: our own window.
-        unsafe { SetCapture(self.bar) };
-        {
-            let mut ui = self.ui.borrow_mut();
-            match bar::hit(width, x, y) {
-                Some(Part::Seek) if can_seek => ui.drag = Some(bar::seek_position(width, x)),
-                part => ui.pressed = part,
+        unsafe { SetCapture(self.overlay(side).hwnd) };
+        match part {
+            Some(Part::Seek) if enabled => {
+                self.drag.set(Some(Drag::Seek(0.0)));
+                self.drag_to(&hits, x);
             }
+            Some(Part::Volume) if enabled => {
+                self.drag.set(Some(Drag::Volume(0.0)));
+                self.drag_to(&hits, x);
+            }
+            part => self.overlay(side).ui.borrow_mut().pressed = part,
         }
         self.update_chrome(now_us());
-        self.render_bar();
+        self.render(side);
     }
 
-    fn bar_up(&self, x: i32, y: i32) {
-        let (s, width) = self.bar_scale();
+    fn overlay_up(&self, side: Side, x: i32, y: i32) {
+        let (_, s) = self.overlay_width(side);
         let (x, y) = (x as f32 / s, y as f32 / s);
         // SAFETY: no preconditions.
         unsafe {
             let _ = ReleaseCapture();
         }
-        let (drag, pressed) = {
-            let mut ui = self.ui.borrow_mut();
-            (ui.drag.take(), ui.pressed.take())
-        };
-        if let Some(position) = drag {
+        let drag = self.drag.take();
+        let pressed = self.overlay(side).ui.borrow_mut().pressed.take();
+        if let Some(Drag::Seek(position)) = drag {
             let length = self
                 .state
                 .borrow()
@@ -886,20 +1111,20 @@ impl App {
                 });
             }
         } else if let Some(part) = pressed
-            && bar::hit(width, x, y) == Some(part)
+            && overlay::hit_at(&self.hits(side), x, y) == Some(part)
         {
-            self.act(part);
+            self.act(side, part);
         }
-        self.render_bar();
+        self.render(side);
     }
 
-    fn bar_leave(&self) {
+    fn overlay_leave(&self, side: Side) {
         {
-            let mut ui = self.ui.borrow_mut();
+            let mut ui = self.overlay(side).ui.borrow_mut();
             ui.tracking_leave = false;
             ui.hover = None;
         }
-        self.render_bar();
+        self.render(side);
     }
 
     fn toggle_full_screen(&self) {
@@ -956,6 +1181,7 @@ impl App {
         self.layout();
     }
 
+    /// The context menu (right click, the menu key).
     fn show_menu(&self, lparam: LPARAM) {
         let (x, y) = if lparam.0 == -1 {
             let p = self.cursor();
@@ -963,19 +1189,26 @@ impl App {
         } else {
             (win::x_of(lparam), win::y_of(lparam))
         };
+        self.menu_at(x, y, TPM_LEFTALIGN | TPM_TOPALIGN);
+    }
+
+    fn tracks(&self) -> (Vec<TrackOption>, Vec<TrackOption>) {
+        self.state
+            .borrow()
+            .as_ref()
+            .map_or_else(Default::default, |s| {
+                (s.audio_tracks.clone(), s.subtitle_tracks.clone())
+            })
+    }
+
+    /// The window's menu, as the context menu or from the top overlay's
+    /// More button: open, back, the tracks and full screen.
+    fn menu_at(&self, x: i32, y: i32, align: TRACK_POPUP_MENU_FLAGS) {
         let on_player = self.on_player();
         let can_go_back = self.nav.borrow().can_go_back();
-        let state = self.state.borrow().clone();
-        let audio = state
-            .as_ref()
-            .map(|s| s.audio_tracks.clone())
-            .unwrap_or_default();
-        let subtitles = state
-            .as_ref()
-            .map(|s| s.subtitle_tracks.clone())
-            .unwrap_or_default();
-        // SAFETY: a menu we build, show and destroy here.
-        let command = unsafe {
+        let (audio, subtitles) = self.tracks();
+        // SAFETY: a menu we build here; run_menu shows and destroys it.
+        unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
@@ -1006,10 +1239,49 @@ impl App {
                 };
                 let _ = AppendMenuW(menu, MF_STRING, ID_FULL_SCREEN, &HSTRING::from(fs));
             }
+            self.run_menu(menu, x, y, align, &audio, &subtitles);
+        }
+    }
+
+    /// The control bar's tracks button: audio and subtitles, over the
+    /// button at `x`, `y` (its top left corner).
+    fn tracks_menu(&self, x: i32, y: i32) {
+        let (audio, subtitles) = self.tracks();
+        // SAFETY: a menu we build here; run_menu shows and destroys it.
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            add_tracks(menu, presenters::labels::AUDIO, &audio, ID_AUDIO);
+            add_tracks(menu, presenters::labels::SUBTITLES, &subtitles, ID_SUBTITLE);
+            self.run_menu(
+                menu,
+                x,
+                y,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                &audio,
+                &subtitles,
+            );
+        }
+    }
+
+    /// Show `menu`, keeping the chrome up while it is open, destroy it and
+    /// run the command picked.
+    unsafe fn run_menu(
+        &self,
+        menu: HMENU,
+        x: i32,
+        y: i32,
+        align: TRACK_POPUP_MENU_FLAGS,
+        audio: &[TrackOption],
+        subtitles: &[TrackOption],
+    ) {
+        // SAFETY: a menu the caller built; destroyed here.
+        let command = unsafe {
             self.menu_open.set(true);
             let command = TrackPopupMenuEx(
                 menu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | align).0,
                 x,
                 y,
                 self.main,
@@ -1036,6 +1308,7 @@ impl App {
             }
             _ => {}
         }
+        self.update_chrome(now_us());
     }
 
     fn open_dialog(&self) {
@@ -1124,8 +1397,11 @@ impl App {
             let _ = SetFocus(Some(if on_player { self.main } else { self.list.hwnd }));
             let _ = SetWindowTextW(self.main, &HSTRING::from(title));
         }
+        self.show_open_button();
         self.chrome.borrow_mut().activity(now_us());
         self.update_chrome(now_us());
+        // Back may lead somewhere now.
+        self.render(Side::Top);
     }
 
     /// Esc or Backspace on the player: back to the folder, if one is open.

@@ -10,6 +10,8 @@ mod bar;
 mod gfx;
 mod layered;
 mod list;
+mod overlay;
+mod top;
 mod win;
 
 use std::path::PathBuf;

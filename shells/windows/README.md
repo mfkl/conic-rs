@@ -62,14 +62,20 @@ clip of 10 s or more.
 | P / N | Previous / next in the queue |
 | F, double-click | Full screen |
 | Esc | Leave full screen (before going back) |
-| Right-click | Menu: open file or folder, back, audio track, subtitle track, full screen |
-| Seek bar | Click or drag |
+| Right-click, ⋯ (top right) | Menu: open file or folder, back, audio track, subtitle track, full screen |
+| ← (top left) | Back to the folder, when one is open |
+| Tracks button (bottom left) | Audio and subtitle tracks |
+| Seek bar | Click or drag; the time follows the drag, the seek happens on release |
+| Volume slider | Click or drag; the volume follows the drag |
+| Open file… (empty player) | Open files |
 
 The keys are the core's (`core/presenters/src/desktop/keys.rs`): the shell
 only turns key codes into its `Key`.
 
-The control bar hides after 3 s without mouse activity while playing, and
-stays while paused, stopped, or while the pointer is over it. The rule lives
+The overlays (title and menu at the top, the control bar at the bottom)
+hide after 3 s without mouse activity while playing, and stay while paused,
+stopped, while the pointer is over them, during a drag, or while one of their
+menus is open. The rule lives
 in `core/presenters/src/chrome.rs`, with its tests.
 
 ## How it is put together
@@ -80,12 +86,19 @@ in `core/presenters/src/chrome.rs`, with its tests.
   window; libvlc's own mouse and key handling is off. The presenter calls
   back on the player thread; the callback stores the latest state and posts
   `WM_APP + 1` to the main window, which reads it on the UI thread.
-- `bar.rs`: the control bar's layout, hit testing and drawing.
-- `layered.rs`: the bar is an owned, non-activating layered popup over the
-  video, drawn with Direct2D into a 32-bit DIB and shown with
+- `top.rs`, `bar.rs`: the two overlays' layouts and drawing, after
+  conic's and VLC 4's: back, title and menu at the top; times, an
+  edge-to-edge seek bar, tracks, the transport centered on the window, mute,
+  volume and full screen at the bottom. A narrow bar drops the volume slider,
+  then the 10 s skips.
+- `overlay.rs`: what both overlays share: their parts, hit testing, and
+  drawing buttons and sliders.
+- `layered.rs`: each overlay is an owned, non-activating layered popup over
+  the video, drawn with Direct2D into a 32-bit DIB and shown with
   `UpdateLayeredWindow` (per-pixel alpha), as in conic's `LayeredWindow.cs`.
   A child window would be covered by libvlc's video surface.
-- `gfx.rs`: Direct2D 1.0 and DirectWrite factories and drawing helpers.
+- `gfx.rs`: Direct2D 1.0 and DirectWrite factories, text, and conic's icons
+  (`core/icons`) made into path geometry once and scaled to each button.
 - `list.rs`: the folder screen, a standard virtual list view (report view,
   `LVS_OWNERDATA`) as in conic's `Controls.cs`. The core's
   `FolderPresenter` gives the rows' text and the thumbnail files; libvlc 4's
@@ -102,9 +115,8 @@ displayed second changes.
 
 ## Known gaps
 
-- No UI Automation for the drawn bar yet (screen readers see an empty popup).
-- Icons are simple shapes, not conic's path icons.
-- No volume control.
+- No UI Automation for the drawn overlays yet (screen readers see empty
+  popups).
 - Not yet run on Windows 7 itself: CI checks the win7 build's imports, and
   it plays on Windows 10.
 - The folder list shows one folder, without its subfolders, and does not

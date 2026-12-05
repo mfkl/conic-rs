@@ -19,5 +19,5 @@ pub use folder::{FolderPresenter, FolderRow, FolderScreenState, Thumbnails};
 pub use player::{
     Location, NowPlaying, PlayPause, PlaybackStatus, PlayerIntent, PlayerPresenter,
     PlayerScreenState, SKIP_US, TrackOption, VideoRect, VolumeIcon, VolumeState, fit_video,
-    present,
+    present, volume_percent,
 };

@@ -11,7 +11,7 @@ use player::{
 use presenters::format::{format_length, format_queue_position, format_time, track_label};
 use presenters::{
     NowPlaying, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
-    VolumeIcon, present,
+    VolumeIcon, present, volume_percent,
 };
 
 const S: i64 = 1_000_000;
@@ -360,6 +360,17 @@ fn the_volume_control_says_what_it_does() {
     );
     p.update(Msg::Intent(Intent::SetVolume { percent: 0 }), 0);
     assert_eq!(screen(&p).volume.icon, VolumeIcon::Muted, "silent");
+}
+
+#[test]
+fn a_volume_slider_maps_back_to_the_volume_it_shows() {
+    for percent in 0..=player::MAX_VOLUME {
+        let mut p = playing(1);
+        p.update(Msg::Intent(Intent::SetVolume { percent }), 0);
+        assert_eq!(volume_percent(screen(&p).volume.level), percent);
+    }
+    assert_eq!(volume_percent(-0.5), 0);
+    assert_eq!(volume_percent(2.0), player::MAX_VOLUME);
 }
 
 #[test]

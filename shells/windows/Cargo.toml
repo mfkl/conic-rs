@@ -18,6 +18,7 @@ name = "conic"
 path = "src/main.rs"
 
 [dependencies]
+icons = { path = "../../core/icons" }
 player = { path = "../../core/player" }
 presenters = { path = "../../core/presenters" }
 windows-numerics = "0.101"

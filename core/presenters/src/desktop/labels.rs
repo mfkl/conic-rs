@@ -6,6 +6,8 @@ use crate::PlayerScreenState;
 
 pub const APP_NAME: &str = "Conic";
 pub const OPEN_HINT: &str = "Drop files or a folder here, or press Ctrl+O to open a file";
+/// The button under [`OPEN_HINT`].
+pub const OPEN_BUTTON: &str = "Open file\u{2026}";
 pub const OPEN_FILES: &str = "Open file\u{2026}\tCtrl+O";
 pub const OPEN_FOLDER: &str = "Open folder\u{2026}\tCtrl+Shift+O";
 pub const BACK_TO_FOLDER: &str = "Back to folder\tEsc";
@@ -38,5 +40,33 @@ pub fn video_placeholder(state: &PlayerScreenState) -> Option<&str> {
         (Some(error), _) => Some(error),
         (None, crate::PlaybackStatus::Idle) => Some(OPEN_HINT),
         _ => None,
+    }
+}
+
+/// The button the empty video area offers, with [`video_placeholder`]'s
+/// hint: while nothing is loaded.
+pub fn open_action(state: &PlayerScreenState) -> Option<&'static str> {
+    (state.error_text.is_none() && state.status == crate::PlaybackStatus::Idle)
+        .then_some(OPEN_BUTTON)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PlaybackStatus, present};
+    use player::{Intent, Msg, Player};
+
+    #[test]
+    fn the_open_button_shows_with_the_hint_only() {
+        let mut p = Player::new();
+        let idle = present(p.model());
+        assert_eq!(video_placeholder(&idle), Some(OPEN_HINT));
+        assert_eq!(open_action(&idle), Some(OPEN_BUTTON));
+
+        let items = vec![player::MediaItem::from_path("/media/a.mkv")];
+        p.update(Msg::Intent(Intent::Open { items, start: 0 }), 0);
+        let opening = present(p.model());
+        assert_eq!(opening.status, PlaybackStatus::Loading);
+        assert_eq!(open_action(&opening), None);
     }
 }
