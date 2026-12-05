@@ -37,3 +37,13 @@ abi = "x86_64"
 file = "libvlc-android-x86_64.tar.gz"
 mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/libvlc-android-x86_64.tar.gz"
 sha512 = "d599fee033e4ec47cb4f2db277309d486db839988237dcd6cccdb838149ca5337318a85c8c2edf65eb9c9b86f57ff7f1b9e609622ab02e258cf20230708b850e"
+
+[linux-x86_64]
+# VideoLAN's nightly snap (core24), runtime only: a snap has no headers, so
+# `fetch.py linux-x86_64 --check-headers` compares the libvlc_* symbols that
+# libvlc.so.12 exports with the functions core/vlc-sys/include/vlc declares.
+# Snap version 4.0.0-dev-40051-ga446f1d592: the same VLC commit as win64.
+vlc_commit = "a446f1d592"
+file = "vlc_4.0.0-dev-40051-ga446f1d592_amd64.snap"
+url = "https://artifacts.videolan.org/vlc/nightly-snap/20261203-0457/vlc_4.0.0-dev-40051-ga446f1d592_amd64.snap"
+sha512 = "6fa58ce89d989ca8835a68b234819ac622eea9d4c74cddac09cfa1e990bd0300b68aa7f95555c1d14643662756a68df93c56a44b83c891a221a490df26f5ca48"

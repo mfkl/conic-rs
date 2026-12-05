@@ -47,6 +47,32 @@ jobs:
         working-directory: core
         run: cargo test --workspace --locked
 
+  test-linux:
+    name: cargo test (linux-x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install unsquashfs
+        run: sudo apt-get install -y --no-install-recommends squashfs-tools
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-linux-x86_64-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        run: python engine/fetch.py linux-x86_64 --check-headers
+      - name: Install the pinned Rust toolchain
+        working-directory: core
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Test
+        working-directory: core
+        run: cargo test --workspace --locked
+
   android-core:
     name: core .aar (arm64-v8a, x86_64)
     runs-on: ubuntu-latest

@@ -7,6 +7,12 @@ Raw bindings to the prebuilt libvlc 4 pinned in `engine/libvlc.toml`.
   libclang.
 - `build.rs` only links: it adds `$LIBVLC_DIR/<platform>/lib` (set in
   `core/.cargo/config.toml`) and links `libvlc`.
+- Test binaries run through `engine/with-libvlc.cmd` (Windows) or
+  `engine/with-libvlc.sh` (Linux), which put the staged libvlc on the loader
+  path.
+- Linux's pin is a snap, which has no headers: `fetch.py linux-x86_64
+  --check-headers` checks that `libvlc.so` exports exactly the functions
+  `include/vlc` declares.
 
 ## Moving the pin
 

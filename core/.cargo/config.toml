@@ -9,3 +9,8 @@ runner = "../engine/with-libvlc.cmd"
 
 [target.x86_64-win7-windows-msvc]
 runner = "../engine/with-libvlc.cmd"
+
+# On Linux the staged libvlc and the snap libraries the host lacks sit in
+# engine/dist/linux-x86_64/lib: run binaries with it on LD_LIBRARY_PATH.
+[target.x86_64-unknown-linux-gnu]
+runner = "../engine/with-libvlc.sh"

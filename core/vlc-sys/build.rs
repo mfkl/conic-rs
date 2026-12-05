@@ -24,6 +24,7 @@ fn main() {
         ("windows", "msvc", "x86_64") => ("win64", "libvlc.lib", "libvlc"),
         ("android", _, "aarch64") => ("android-arm64-v8a", "libvlc.so", "vlc"),
         ("android", _, "x86_64") => ("android-x86_64", "libvlc.so", "vlc"),
+        ("linux", "gnu", "x86_64") => ("linux-x86_64", "libvlc.so", "vlc"),
         _ => panic!("vlc-sys: no pinned libvlc for target {target} yet (see engine/libvlc.toml)"),
     };
 
