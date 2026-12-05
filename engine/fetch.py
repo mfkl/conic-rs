@@ -26,7 +26,7 @@ no headers (the bindings' own include/vlc is the API):
     lib/      libvlc.so*, libvlccore.so*, and the libraries the snap bundles
               that this host lacks (by soname); never one the host has, so a
               GTK process never loads a second glib, GL or libstdc++
-    lib/vlc/  plugins/ (without gui/: Qt and skins), plugins.dat, helpers
+    lib/vlc/  plugins/ (without gui/: Qt and skins) and plugins.dat
     libexec/  vlc/ (lua scripts, vlc-preparser)
 
 What lib/ needs from the snap depends on the host's libraries: stage again
@@ -231,6 +231,10 @@ def stage_linux(archive: Path, pin: dict, out: Path) -> None:
     for f in sorted((usr / "lib").glob("libvlc*.so*")):
         f.replace(lib / f.name)
     (usr / "lib" / "vlc").replace(lib / "vlc")
+    # Plugins link libvlc_pulse, libvlc_vdpau and libvlc_xcb_events, which
+    # the snap finds on its LD_LIBRARY_PATH: put them on ours.
+    for f in sorted((lib / "vlc").glob("libvlc_*.so*")):
+        f.replace(lib / f.name)
     # Interfaces: Qt (needs the KDE content snap) and skins. The core drives
     # libvlc itself, and a GTK 4 process must never load the GTK 3 Qt theme.
     shutil.rmtree(lib / "vlc" / "plugins" / "gui")
