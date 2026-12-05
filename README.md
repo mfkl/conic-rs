@@ -99,10 +99,15 @@ cover every platform at once.
 
 ```
 engine/          libvlc pins and fetch script
-core/            Rust workspace: vlc-sys, platform, library, player, presenters, ffi
+core/            Rust workspace: vlc-sys, platform, icons, library, player, presenters, ffi
 shells/windows/  Win32 app
 shells/android/  Compose app
 ```
+
+## Credits
+
+The player's icons are Conic's, from the VLC Redesign by Juxtopposed
+(`core/icons`).
 
 ## License
 
