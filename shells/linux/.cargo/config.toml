@@ -1,0 +1,8 @@
+[env]
+# Where engine/fetch.py stages the pinned libvlc builds.
+LIBVLC_DIR = { value = "../../engine/dist", relative = true }
+
+# The app links libvlc.so, which needs libraries staged beside it: run it
+# with the staged lib/ on LD_LIBRARY_PATH.
+[target.x86_64-unknown-linux-gnu]
+runner = "../../engine/with-libvlc.sh"

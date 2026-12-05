@@ -1,0 +1,53 @@
+# Builds the Linux shell against Ubuntu 24.04's GTK 4.14 and libadwaita 1.5,
+# the oldest it supports. Running it is still a manual test: under Xvfb
+# there is only llvmpipe, which libvlc's libplacebo refuses
+# (shells/linux/README.md).
+
+name: linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CONIC_LIBVLC_CACHE: ${{ github.workspace }}/.libvlc-cache
+
+jobs:
+  shell:
+    name: Linux shell (x86_64)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: shells/linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install GTK 4, libadwaita and unsquashfs
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          libgtk-4-dev libadwaita-1-dev squashfs-tools
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-linux-x86_64-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        working-directory: .
+        run: python engine/fetch.py linux-x86_64
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: shells/linux
+      - name: Clippy
+        run: cargo clippy --locked --release -- -D warnings
+      - name: Build
+        run: cargo build --locked --release

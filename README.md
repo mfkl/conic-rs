@@ -18,7 +18,7 @@ menus and dialogs are standard platform controls.
 | Android 6+ | Jetpack Compose | Kotlin | UniFFI Kotlin bindings (`.aar`), plus one JNI call for the surface | `SurfaceView` (`ANativeWindow`) | Proof of concept |
 | iOS | SwiftUI, UIKit for the video view | Swift | UniFFI Swift bindings (xcframework) | `UIView` | Planned (mobile) |
 | macOS | SwiftUI, AppKit for video, full screen and menus | Swift | UniFFI Swift bindings (xcframework) | `NSView` | Planned (desktop) |
-| Linux | GTK4 + libadwaita (gtk4-rs) | Rust | Direct crate dependency | GTK widget | Planned (desktop) |
+| Linux | GTK4 + libadwaita (gtk4-rs) | Rust | Direct crate dependency | `GtkGLArea`, fed by libvlc's OpenGL callbacks | Proof of concept |
 
 TV platforms are out of scope for the first release.
 
@@ -43,6 +43,7 @@ generated libvlc bindings.
 | --- | --- | --- | --- | --- |
 | Android | **78%** | 22% | 1,690: player and presenters, bindings layer | 470: Compose shell (265), surface handling in the core (205) |
 | Windows | **48%** | 52% | 1,570: player and presenters, desktop rules | 1,710: Win32 shell |
+| Linux | **49%** | 51% | 1,570: player and presenters, desktop rules | 1,620: GTK shell (1,505), OpenGL surface in the core (115) |
 
 All platforms share 1,410 lines: the player and the common presenters. The
 Windows share is lower because its control bar is drawn by hand with raw
@@ -102,6 +103,7 @@ engine/          libvlc pins and fetch script
 core/            Rust workspace: vlc-sys, platform, icons, library, player, presenters, ffi
 shells/windows/  Win32 app
 shells/android/  Compose app
+shells/linux/    GTK 4 app
 ```
 
 ## Credits
