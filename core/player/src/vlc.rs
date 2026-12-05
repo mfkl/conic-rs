@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
-#[cfg(target_os = "android")]
 use std::sync::Arc;
 
 #[cfg(target_os = "android")]
@@ -18,6 +17,7 @@ use vlc_sys as sys;
 
 #[cfg(target_os = "android")]
 use crate::android;
+use crate::gl::{GlSurface, GlTarget};
 use crate::runtime::EventSink;
 use crate::{
     Clock, Command, Engine, EngineError, EngineEvent, EngineState, StopReason, Timepoint, Track,
@@ -35,6 +35,8 @@ pub enum VideoOutput {
     Own,
     /// Render into this Win32 window (an `HWND`).
     Hwnd(isize),
+    /// Render through libvlc's OpenGL callbacks into the shell's surface.
+    OpenGl(Arc<dyn GlSurface>),
     /// Render into whatever `ANativeWindow` the shell attached.
     #[cfg(target_os = "android")]
     Android(Arc<AndroidSurface>),
@@ -45,6 +47,7 @@ impl std::fmt::Debug for VideoOutput {
         match self {
             VideoOutput::Own => f.write_str("Own"),
             VideoOutput::Hwnd(h) => write!(f, "Hwnd({h:#x})"),
+            VideoOutput::OpenGl(_) => f.write_str("OpenGl"),
             #[cfg(target_os = "android")]
             VideoOutput::Android(_) => f.write_str("Android"),
         }
@@ -91,6 +94,8 @@ struct Shared {
     generations: Mutex<Vec<(usize, u64)>>,
     player_cbs: sys::libvlc_media_player_cbs,
     watch_cbs: sys::libvlc_media_player_watch_time_cbs,
+    /// libvlc's video callbacks' target, for [`VideoOutput::OpenGl`].
+    gl: Option<Box<GlTarget>>,
 }
 
 pub struct VlcEngine {
@@ -132,6 +137,10 @@ impl VlcEngine {
             generations: Mutex::new(Vec::new()),
             player_cbs: unsafe { std::mem::zeroed() },
             watch_cbs: unsafe { std::mem::zeroed() },
+            gl: match &options.video {
+                VideoOutput::OpenGl(surface) => Some(GlTarget::new(surface.clone())),
+                _ => None,
+            },
         });
         shared.player_cbs.version = 0;
         shared.player_cbs.on_state_changed = Some(on_state_changed);
@@ -408,6 +417,24 @@ unsafe fn create_player(
             sys::libvlc_video_set_mouse_input(player, 0);
             sys::libvlc_video_set_key_input(player, 0);
         },
+        // SAFETY: player is valid; `shared` (which holds the target)
+        // outlives it.
+        VideoOutput::OpenGl(_) => {
+            let attached = shared
+                .gl
+                .as_ref()
+                .is_some_and(|gl| unsafe { gl.attach(player) });
+            if !attached {
+                // SAFETY: valid and released once; nothing renders yet.
+                unsafe {
+                    sys::libvlc_media_player_unwatch_time(player);
+                    sys::libvlc_media_player_release(player);
+                }
+                return Err(EngineError(
+                    "libvlc_video_set_output_callbacks failed".into(),
+                ));
+            }
+        }
         // SAFETY: player is valid; the engine keeps the surface (in its
         // VideoOutput) until after the player is released.
         #[cfg(target_os = "android")]
