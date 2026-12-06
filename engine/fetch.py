@@ -24,13 +24,14 @@ linux-x86_64 stages the runtime from VideoLAN's nightly snap, which carries
 no headers (the bindings' own include/vlc is the API):
 
     lib/      libvlc.so*, libvlccore.so*, and the libraries the snap bundles
-              that this host lacks (by soname); never one the host has, so a
-              GTK process never loads a second glib, GL or libstdc++
+              that they and the plugins need, except SYSTEM_LIBRARIES (glibc,
+              GL, the GLib and GTK stack, X11 and Wayland, ...), which always
+              come from the system, so a GTK process never runs a snap copy
     lib/vlc/  plugins/ (without gui/: Qt and skins) and plugins.dat
     libexec/  vlc/ (lua scripts, vlc-preparser)
 
-What lib/ needs from the snap depends on the host's libraries: stage again
-after a distribution upgrade (delete engine/dist/linux-x86_64).
+The result depends on the pin only, not on the host. What the snap has but
+cannot be staged is listed in LEFT_OUT; anything else unresolved fails.
 
 Needs Python 3.11+ (standard library only); for win64, 7-Zip: only the
 nightly's .7z carries the SDK; for linux-x86_64, unsquashfs (squashfs-tools)
@@ -41,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import fnmatch
 import hashlib
 import os
 import shutil
@@ -203,21 +205,71 @@ def elf_needed(path: Path) -> list[str]:
     return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", out)
 
 
-def host_sonames() -> set[str]:
-    """Sonames the host's dynamic loader resolves for x86_64."""
-    out = subprocess.run([need("ldconfig", "libc-bin"), "-p"], capture_output=True, text=True).stdout
-    return {line.split()[0] for line in out.splitlines()[1:] if "x86-64" in line}
+# Libraries libvlc's dependencies may need but that are never staged from
+# the snap: the process takes them from the system. A process runs one copy
+# of each soname, so a snap copy on LD_LIBRARY_PATH would replace the
+# system's for GTK too. These are what a GTK 4 process loads, what must
+# match the system's GPU drivers and daemons, and the rest of the base system
+# that the snap takes from its base snap (core24) rather than bundling.
+# Everything else the snap bundles is staged, even when the system has it
+# (VA-API, VDPAU and OpenCL loaders, the PulseAudio and JACK clients...): a
+# host that lacks one must not lose a plugin, and GTK never loads them. Matched
+# against the soname without ".so..." (fnmatch). Staging depends on the pin
+# and these lists only, never on the host.
+SYSTEM_LIBRARIES = {
+    "C and C++ runtime":
+        "ld-linux-x86-64 libc libm libmvec libdl libpthread librt libresolv libutil libanl libcrypt "
+        "libstdc++ libgcc_s",
+    "GL, EGL and Vulkan (the GPU's drivers)":
+        "libGL libGLX libGLX_* libGLdispatch libEGL libGLES* libOpenGL libgbm libdrm libdrm_* libvulkan "
+        "libxshmfence libepoxy",
+    "GLib, GTK and what they load":
+        "libglib-2.0 libgobject-2.0 libgio-2.0 libgmodule-2.0 libgthread-2.0 libcairo libcairo-* "
+        "libpango-1.0 libpango*-1.0 libharfbuzz libharfbuzz-* libfreetype libfontconfig libfribidi "
+        "libpixman-1 libgraphite2 libthai libdatrie libgdk_pixbuf-2.0 librsvg-2 libpng16 libjpeg libtiff "
+        "libwebp libwebpdemux libsharpyuv libLerc libjbig libdeflate liblcms2 libexpat libffi libpcre2-* "
+        "libmount libblkid libselinux libz libbz2 liblzma libzstd liblz4 libbrotli* libcups libavahi-* "
+        "libsasl2 libssh2 libcolord*",
+    "X11 and Wayland":
+        "libX* libxcb libxcb-* libxkbcommon libxkbcommon-* libICE libSM libwayland-* libdecor-0",
+    "System services: D-Bus, systemd, udev, ALSA (its configuration and plugins are the system's)":
+        "libdbus-1 libsystemd libudev libasound libapparmor",
+    "Cryptography and the rest of the base system (core24)":
+        "libcrypto libssl libgnutls libnettle libhogweed libtasn1 libp11-kit libidn2 libunistring libgmp "
+        "libgcrypt libgpg-error libgssapi_krb5 libkrb5 libk5crypto libkrb5support libcom_err libkeyutils "
+        "libacl libattr libbsd libmd liblzo2 libncursesw libtinfo libxxhash libdb-5.3 libcap libuuid",
+}
+SYSTEM_PATTERNS = [pattern for names in SYSTEM_LIBRARIES.values() for pattern in names.split()]
+
+# What the snap has that is not staged, on purpose, because it needs a
+# library that neither the snap nor SYSTEM_LIBRARIES provides: its path
+# under lib/vlc or libexec/vlc, and why it can go.
+LEFT_OUT = {
+    "plugins/codec/libfaad_plugin.so":
+        "needs libfaad.so.2, which the snap does not bundle; FFmpeg's decoder (the avcodec plugin) "
+        "plays AAC and HE-AAC",
+    "vlc-qt-check": "needs Qt 6; it checks that the Qt interface (gui/, not staged) can start",
+}
+
+
+def is_system(soname: str) -> bool:
+    stem = soname.split(".so")[0]
+    return any(fnmatch.fnmatchcase(stem, pattern) for pattern in SYSTEM_PATTERNS)
+
+
+def is_elf(path: Path) -> bool:
+    with path.open("rb") as f:
+        return f.read(4) == b"\x7fELF"
 
 
 def stage_linux(archive: Path, pin: dict, out: Path) -> None:
     """Stage libvlc from the nightly snap so it runs outside the snap.
 
     Same layout as the snap's usr/: libvlccore finds lib/vlc/plugins and
-    libexec/vlc next to itself, so nothing needs VLC_PLUGIN_PATH. The snap's
-    own library folder is mostly Ubuntu 24.04 (core24); of those, only the
-    sonames this host lacks are staged, beside libvlc in lib/, so the loader
-    search path (LD_LIBRARY_PATH=lib, see engine/with-libvlc.sh) shadows
-    nothing the host provides."""
+    libexec/vlc next to itself, so nothing needs VLC_PLUGIN_PATH. Beside
+    libvlc in lib/ go the libraries the snap bundles that libvlc, its
+    plugins or its helper programs need, except SYSTEM_LIBRARIES. Fails if
+    anything staged needs a library that is neither staged nor a system one."""
     raw = out / ".raw"
     done = subprocess.run([need("unsquashfs", "squashfs-tools"), "-q", "-n", "-d", str(raw), str(archive),
                            "usr/lib", "usr/libexec/vlc"])
@@ -240,30 +292,45 @@ def stage_linux(archive: Path, pin: dict, out: Path) -> None:
     shutil.rmtree(lib / "vlc" / "plugins" / "gui")
     (out / "libexec").mkdir()
     (usr / "libexec" / "vlc").replace(out / "libexec" / "vlc")
+    for path in LEFT_OUT:
+        where = lib / "vlc" / path if path.startswith("plugins/") else out / "libexec" / "vlc" / path
+        if not where.is_file():
+            sys.exit(f"fetch: LEFT_OUT names {path}, which this snap does not have: update the list")
+        where.unlink()
 
     bundled = {p.name: p for p in sorted((usr / "lib" / "x86_64-linux-gnu").rglob("*.so*"))}
-    host = host_sonames()
     ours = {p.name for p in lib.rglob("*.so*")}
     staged: set[str] = set()
-    missing: dict[str, set[str]] = {}
-    todo = [p for p in lib.rglob("*.so*") if p.is_file() and not p.is_symlink()]
+    system: set[str] = set()
+    unresolved: dict[str, set[str]] = {}
+    todo = sorted(p for d in (lib, out / "libexec") for p in d.rglob("*")
+                  if p.is_file() and not p.is_symlink() and is_elf(p))
     while todo:
         elf = todo.pop()
         for name in elf_needed(elf):
-            if name in host or name in ours or name in staged:
+            if name in ours or name in staged:
                 continue
-            if name not in bundled:
-                missing.setdefault(name, set()).add(elf.name)
-                continue
-            src = bundled[name].resolve()
-            shutil.copyfile(src, lib / name)
-            staged.add(name)
-            todo.append(lib / name)
-    (lib / "SNAP-LIBRARIES").write_text("".join(f"{n}\n" for n in sorted(staged)))
-    for name, users in sorted(missing.items()):
-        print(f"fetch: {name} is neither on this host nor in the snap; these will not load: {', '.join(sorted(users))}")
-    print(f"fetch: staged {len(staged)} libraries from the snap that this host lacks (lib/SNAP-LIBRARIES)")
+            if is_system(name):
+                system.add(name)
+            elif name in bundled:
+                shutil.copyfile(bundled[name].resolve(), lib / name)
+                staged.add(name)
+                todo.append(lib / name)
+            else:
+                unresolved.setdefault(name, set()).add(str(elf.relative_to(out)))
     shutil.rmtree(raw)
+    if unresolved:
+        for name, users in sorted(unresolved.items()):
+            print(f"fetch: {name} is neither in the snap nor a system library; needed by "
+                  + ", ".join(sorted(users)))
+        sys.exit("fetch: unresolved libraries: add them to SYSTEM_LIBRARIES, or what needs them to LEFT_OUT "
+                 "(engine/fetch.py)")
+    (lib / "SNAP-LIBRARIES").write_text("".join(f"{n}\n" for n in sorted(staged)))
+    (lib / "SYSTEM-LIBRARIES").write_text("".join(f"{n}\n" for n in sorted(system)))
+    print(f"fetch: staged {len(staged)} libraries from the snap (lib/SNAP-LIBRARIES); "
+          f"{len(system)} come from the system (lib/SYSTEM-LIBRARIES)")
+    for path, why in LEFT_OUT.items():
+        print(f"fetch: left out {path}: {why}")
 
     # The snap's plugins.dat lists gui/ too; rebuild it for what is staged.
     env = dict(os.environ, LD_LIBRARY_PATH=str(lib))

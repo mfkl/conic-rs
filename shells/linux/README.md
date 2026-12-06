@@ -15,15 +15,36 @@ It unpacks VideoLAN's nightly snap (`engine/libvlc.toml`) into
 `engine/dist/linux-x86_64/`, in the snap's own layout so libvlc runs outside
 the snap:
 
-- `lib/`: `libvlc.so`, `libvlccore.so`, libvlc's helper libraries, and those
-  of the snap's bundled libraries that this machine lacks. Never one it has,
-  so the GTK process never loads a second glib, GL or libstdc++.
-  `lib/SNAP-LIBRARIES` lists them. Stage again after a distribution upgrade
-  (delete the folder first).
+- `lib/`: `libvlc.so`, `libvlccore.so`, libvlc's helper libraries, and every
+  library the snap bundles that they, the plugins or `libexec/vlc` need,
+  except the system's (listed in `lib/SNAP-LIBRARIES`).
 - `lib/vlc/plugins/`: the plugins (without `gui/`, the Qt and skins
   interfaces) and their cache. libvlccore finds them next to itself, so
   `VLC_PLUGIN_PATH` is not needed.
 - `libexec/vlc/`: lua scripts and `vlc-preparser`.
+
+What comes from the system instead is a fixed list in `engine/fetch.py`
+(`SYSTEM_LIBRARIES`): glibc and libstdc++; GL, EGL and Vulkan; GLib, GTK
+and every library a GTK process loads (cairo, pango, harfbuzz, fontconfig,
+image formats...); X11 and Wayland; D-Bus, systemd, udev and ALSA; and the
+base system the snap takes from its base snap (OpenSSL, GnuTLS, compression).
+A process runs one copy of each soname, so a snap copy there would replace
+the system's for GTK too. Everything else the snap bundles is staged, even
+where the system has it (VA-API and VDPAU loaders, PulseAudio and JACK
+clients...). `lib/SYSTEM-LIBRARIES` lists what the staged files need from
+the system; a library missing from the host only stops the plugins that
+need it (on a host without `libxcb-composite` and `libxcb-keysyms`, X11
+screen capture and X11 hotkeys, which Conic does not use).
+
+So what is staged depends on the pin alone, the same on every machine.
+`fetch.py` fails if a staged file needs a library that is neither staged nor
+on the system list. What the snap has but cannot be staged is left out on
+purpose and listed in `LEFT_OUT`:
+
+- the faad plugin, which needs `libfaad.so.2`, in neither the snap nor the
+  list. FFmpeg's decoder (the avcodec plugin) plays AAC and HE-AAC.
+- `vlc-qt-check`, which needs Qt 6 and only checks the Qt interface, itself
+  not staged.
 
 The snap has no headers: the bindings' `core/vlc-sys/include/vlc` is the API,
 and `fetch.py linux-x86_64 --check-headers` checks that `libvlc.so` exports
