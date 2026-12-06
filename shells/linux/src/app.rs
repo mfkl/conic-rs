@@ -26,6 +26,7 @@ use presenters::{
     PlayerScreenState, TrackOption, VolumeIcon,
 };
 
+use crate::icon::{self as icon, IconView};
 use crate::seekbar::SeekBar;
 use crate::shots::Shots;
 use crate::video::{AreaGl, GlVideo};
@@ -97,12 +98,15 @@ struct Widgets {
     skip_back: gtk::Button,
     previous: gtk::Button,
     play: gtk::Button,
+    play_icon: IconView,
     next: gtk::Button,
     skip_forward: gtk::Button,
     tracks: gtk::MenuButton,
     mute: gtk::Button,
+    mute_icon: IconView,
     volume: gtk::Scale,
     full_screen: gtk::Button,
+    full_screen_icon: IconView,
 }
 
 pub(crate) struct Ui {
@@ -125,38 +129,21 @@ pub(crate) struct Ui {
     exit: Rc<Cell<i32>>,
 }
 
-fn icon_button(icon: &str, name: &str) -> gtk::Button {
-    let b = gtk::Button::from_icon_name(icon);
-    b.add_css_class("flat");
-    b.add_css_class("circular");
+/// The size of the bars' icons, and of the play button's.
+const ICON: i32 = 22;
+const PLAY_ICON: i32 = 26;
+
+/// A flat round button with one of Conic's icons, named by the core.
+fn icon_button(icon: &'static icons::Icon, name: &str) -> (gtk::Button, IconView) {
+    let (b, view) = icon::button(icon, ICON);
     name_widget(&b, name);
-    b
+    (b, view)
 }
 
 /// A control's name: its tooltip and its accessible name.
 fn name_widget(w: &(impl IsA<gtk::Widget> + IsA<gtk::Accessible>), name: &str) {
     w.set_tooltip_text(Some(name));
     w.update_property(&[gtk::accessible::Property::Label(name)]);
-}
-
-/// Back or forward 10 s: a circular arrow with the core's "10" in it.
-fn skip_button(forward: bool, name: &str) -> gtk::Button {
-    let icon = if forward {
-        "object-rotate-right-symbolic"
-    } else {
-        "object-rotate-left-symbolic"
-    };
-    let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(&gtk::Image::from_icon_name(icon)));
-    let number = gtk::Label::new(Some(names::SKIP_SECONDS));
-    number.add_css_class("skip-seconds");
-    overlay.add_overlay(&number);
-    let b = gtk::Button::new();
-    b.set_child(Some(&overlay));
-    b.add_css_class("flat");
-    b.add_css_class("circular");
-    name_widget(&b, name);
-    b
 }
 
 /// A desktop menu item: the core's label, its shortcut (after a tab) dimmed
@@ -187,12 +174,17 @@ const CSS: &str = "
 .conic-top, .conic-bottom { color: white; box-shadow: none; }
 .conic-top { background: linear-gradient(to bottom, rgba(0,0,0,0.75), rgba(0,0,0,0)); }
 .conic-bottom { background: linear-gradient(to top, rgba(0,0,0,0.8), rgba(0,0,0,0)); padding: 28px 16px 10px 16px; }
-.skip-seconds { font-size: 7pt; font-weight: bold; }
 .conic-video { background: black; }
 .conic-over-video { color: white; }
 .conic-placeholder { font-size: 13pt; }
 .conic-time { font-feature-settings: 'tnum'; font-size: 10pt; }
-.conic-play { min-width: 48px; min-height: 48px; }
+.conic-bar button.circular { min-width: 40px; min-height: 40px; padding: 0; }
+.conic-bar button.conic-play { min-width: 52px; min-height: 52px; background: white; color: black;
+  box-shadow: inset 0 0 0 3px #ff8800; }
+.conic-bar popover > contents { background: rgba(28,28,28,0.96); }
+.conic-bar button.conic-play:hover { background: #e6e6e6; }
+.conic-bar button.conic-play:active { background: #cccccc; }
+.conic-bar button.conic-play:disabled { box-shadow: inset 0 0 0 3px rgba(255,255,255,0.38); }
 ";
 
 fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
@@ -206,7 +198,7 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     );
 
     // Top bar: back, title, overflow menu.
-    let back = icon_button("go-previous-symbolic", names::BACK);
+    let (back, _) = icon_button(&icons::ARROW_LEFT, names::BACK);
     let title = adw::WindowTitle::new(labels::APP_NAME, "");
     let header = adw::HeaderBar::new();
     header.pack_start(&back);
@@ -220,7 +212,7 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     more_popover.add_css_class("menu");
     more_popover.set_child(Some(&menu));
     let more = gtk::MenuButton::new();
-    more.set_icon_name("view-more-symbolic");
+    more.set_child(Some(IconView::new(&icons::MORE, ICON).widget()));
     more.set_popover(Some(&more_popover));
     name_widget(&more, names::MORE);
     header.pack_end(&more);
@@ -236,7 +228,7 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     placeholder.set_wrap(true);
     placeholder.set_justify(gtk::Justification::Center);
     placeholder.add_css_class("conic-placeholder");
-    let open = gtk::Button::with_label(names::OPEN);
+    let open = gtk::Button::with_label(labels::OPEN_BUTTON);
     open.add_css_class("pill");
     open.add_css_class("suggested-action");
     open.set_halign(gtk::Align::Center);
@@ -263,13 +255,14 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     times.set_end_widget(Some(&length));
     let seek = SeekBar::new(names::SEEK);
 
-    let skip_back = skip_button(false, names::BACK_10);
-    let previous = icon_button("media-skip-backward-symbolic", names::PREVIOUS);
-    let play = icon_button("media-playback-start-symbolic", presenters::format::PLAY);
+    let (skip_back, _) = icon_button(&icons::BACKWARD_10_SEC, names::BACK_10);
+    let (previous, _) = icon_button(&icons::PREVIOUS, names::PREVIOUS);
+    let (play, play_icon) = icon::button(&icons::PLAY, PLAY_ICON);
+    name_widget(&play, presenters::format::PLAY);
     play.remove_css_class("flat");
     play.add_css_class("conic-play");
-    let next = icon_button("media-skip-forward-symbolic", names::NEXT);
-    let skip_forward = skip_button(true, names::FORWARD_10);
+    let (next, _) = icon_button(&icons::NEXT, names::NEXT);
+    let (skip_forward, _) = icon_button(&icons::FORWARD_10_SEC, names::FORWARD_10);
     let transport = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     for b in [&skip_back, &previous, &play, &next, &skip_forward] {
         b.set_valign(gtk::Align::Center);
@@ -277,14 +270,15 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     }
 
     let tracks = gtk::MenuButton::new();
-    tracks.set_icon_name("media-view-subtitles-symbolic");
+    tracks.set_child(Some(IconView::new(&icons::SUBTITLES, ICON).widget()));
     tracks.add_css_class("flat");
+    tracks.add_css_class("circular");
     tracks.set_popover(Some(&gtk::Popover::new()));
     tracks.set_direction(gtk::ArrowType::Up);
     tracks.set_valign(gtk::Align::Center);
     name_widget(&tracks, names::TRACKS);
 
-    let mute = icon_button("audio-volume-high-symbolic", names::MUTE);
+    let (mute, mute_icon) = icon_button(&icons::VOLUME_HIGH, names::MUTE);
     mute.set_valign(gtk::Align::Center);
     let volume = gtk::Scale::with_range(
         gtk::Orientation::Horizontal,
@@ -295,7 +289,7 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     volume.set_width_request(110);
     volume.set_valign(gtk::Align::Center);
     volume.update_property(&[gtk::accessible::Property::Label(names::VOLUME)]);
-    let full_screen = icon_button("view-fullscreen-symbolic", names::FULL_SCREEN);
+    let (full_screen, full_screen_icon) = icon_button(&icons::FULLSCREEN, names::FULL_SCREEN);
     full_screen.set_valign(gtk::Align::Center);
     let right = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     right.append(&mute);
@@ -326,6 +320,7 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
     header.add_css_class("conic-top");
     bottom.add_css_class("osd");
     bottom.add_css_class("conic-bottom");
+    bottom.add_css_class("conic-bar");
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -357,12 +352,15 @@ fn build(app: &adw::Application, options: Options, exit: Rc<Cell<i32>>) {
             skip_back,
             previous,
             play,
+            play_icon,
             next,
             skip_forward,
             tracks,
             mute,
+            mute_icon,
             volume,
             full_screen,
+            full_screen_icon,
         },
         video,
         area_gl: RefCell::new(None),
@@ -777,7 +775,9 @@ impl Ui {
         let placeholder = labels::video_placeholder(&s);
         w.placeholder.set_label(placeholder.unwrap_or_default());
         w.placeholder.set_visible(placeholder.is_some());
-        w.open.set_visible(s.status == PlaybackStatus::Idle);
+        let open = labels::open_action(&s);
+        w.open.set_label(open.unwrap_or_default());
+        w.open.set_visible(open.is_some());
         let loading = s.status == PlaybackStatus::Loading;
         w.spinner.set_visible(loading);
         w.spinner.set_spinning(loading);
@@ -789,19 +789,19 @@ impl Ui {
         w.previous.set_sensitive(s.can_previous);
         w.next.set_sensitive(s.can_next);
         w.play.set_sensitive(s.play_pause.enabled);
-        w.play.set_icon_name(if s.play_pause.shows_pause {
-            "media-playback-pause-symbolic"
+        w.play_icon.set(if s.play_pause.shows_pause {
+            &icons::PAUSE
         } else {
-            "media-playback-start-symbolic"
+            &icons::PLAY
         });
         name_widget(&w.play, &s.play_pause.label);
 
         let v = &s.volume;
-        w.mute.set_icon_name(match v.icon {
-            VolumeIcon::Muted => "audio-volume-muted-symbolic",
-            VolumeIcon::Low => "audio-volume-low-symbolic",
-            VolumeIcon::Medium => "audio-volume-medium-symbolic",
-            VolumeIcon::High => "audio-volume-high-symbolic",
+        w.mute_icon.set(match v.icon {
+            VolumeIcon::Muted => &icons::VOLUME_MUTE,
+            VolumeIcon::Low => &icons::VOLUME_LOW,
+            VolumeIcon::Medium => &icons::VOLUME_MEDIUM,
+            VolumeIcon::High => &icons::VOLUME_HIGH,
         });
         name_widget(&w.mute, &v.mute_label);
         w.volume.set_value(v.percent as f64);
@@ -810,10 +810,10 @@ impl Ui {
 
         let full = self.is_full_screen();
         let name = names::full_screen(full);
-        w.full_screen.set_icon_name(if full {
-            "view-restore-symbolic"
+        w.full_screen_icon.set(if full {
+            &icons::FULLSCREEN_EXIT
         } else {
-            "view-fullscreen-symbolic"
+            &icons::FULLSCREEN
         });
         name_widget(&w.full_screen, name);
         set_menu_item(

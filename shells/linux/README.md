@@ -111,7 +111,7 @@ does not come within its time.
 
 | Input | Action |
 | --- | --- |
-| Command line, Ctrl+O, the Open button or menu item, drag and drop | Open files (several make a queue) |
+| Command line, Ctrl+O, Open file… (empty player) or the ⋯ menu, drag and drop | Open files (several make a queue) |
 | Space | Play / pause |
 | Left / Right | Back / forward 10 s |
 | Up / Down | Volume up / down |
@@ -133,10 +133,14 @@ during a seek drag or with a menu open. The pointer hides with it.
 - `app.rs`: the window. libadwaita's `AdwToolbarView`, with the video as its
   content and the two bars over it. The top bar is a header bar with back,
   the title (and the queue position) and the overflow menu; the bottom bar
-  holds the times, the seek bar, tracks, the transport, mute and volume, and
-  full screen. The presenter calls back on the player thread; the state
+  holds the times, the seek bar, tracks, the transport (around a white play
+  button ringed in VLC orange), mute and volume, and full screen, after
+  Conic's and VLC 4's control bar. The presenter calls back on the player thread; the state
   reaches the main loop through `MainContext::invoke` and is drawn as it is.
   Every label and accessible name is the core's.
+- `icon.rs`: Conic's icons (`core/icons`) drawn with cairo in the widget's
+  color, as the Windows shell draws them with Direct2D. SVG arcs become
+  cairo's center-form arcs.
 - `video.rs`: the GL surface for libvlc and the GL area's copy.
 - `seekbar.rs`: the seek bar, drawn with cairo, exposed to screen readers as
   a slider.

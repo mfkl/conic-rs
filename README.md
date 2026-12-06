@@ -43,7 +43,7 @@ generated libvlc bindings.
 | --- | --- | --- | --- | --- |
 | Android | **78%** | 22% | 1,690: player and presenters, bindings layer | 470: Compose shell (265), surface handling in the core (205) |
 | Windows | **48%** | 52% | 1,570: player and presenters, desktop rules | 1,710: Win32 shell |
-| Linux | **49%** | 51% | 1,570: player and presenters, desktop rules | 1,620: GTK shell (1,505), OpenGL surface in the core (115) |
+| Linux | **46%** | 54% | 1,570: player and presenters, desktop rules | 1,820: GTK shell (1,700), OpenGL surface in the core (115) |
 
 All platforms share 1,410 lines: the player and the common presenters. The
 Windows share is lower because its control bar is drawn by hand with raw

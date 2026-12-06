@@ -17,6 +17,7 @@ name = "conic"
 path = "src/main.rs"
 
 [dependencies]
+icons = { path = "../../core/icons" }
 player = { path = "../../core/player" }
 presenters = { path = "../../core/presenters" }
 # GTK 4.14 and libadwaita 1.5: Ubuntu 24.04 and Debian 13 have them.

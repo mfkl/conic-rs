@@ -8,6 +8,7 @@
 //! go to libvlc as they are.
 
 mod app;
+mod icon;
 mod seekbar;
 mod shots;
 mod video;
