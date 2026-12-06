@@ -318,3 +318,64 @@ fn volume_and_mute_come_back_from_libvlc() {
         );
     }
 }
+
+/// A shell's GL surface that refuses every video output, and counts them.
+#[derive(Default)]
+struct RefusingSurface {
+    setups: std::sync::atomic::AtomicUsize,
+}
+
+impl player::gl::GlSurface for RefusingSurface {
+    fn api(&self) -> player::gl::GlApi {
+        player::gl::GlApi::OpenGl
+    }
+    fn setup(&self) -> bool {
+        self.setups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    }
+    fn cleanup(&self) {}
+    fn resize(&self, _: u32, _: u32) -> bool {
+        false
+    }
+    fn make_current(&self, _: bool) -> bool {
+        false
+    }
+    fn proc_address(&self, _: &std::ffi::CStr) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    fn swap(&self) {}
+    fn set_size_reporter(&self, _: Option<player::gl::SizeReporter>) {}
+}
+
+#[test]
+fn video_goes_to_the_shells_gl_surface_and_plays_on_without_it() {
+    let surface = std::sync::Arc::new(RefusingSurface::default());
+    let video = player::vlc::VideoOutput::OpenGl(surface.clone());
+    let (tx, rx) = mpsc::channel();
+    let options = VlcOptions {
+        args: vec!["--aout=adummy".into()],
+        video,
+    };
+    let player = runtime::spawn(
+        move |sink| VlcEngine::new(sink, options),
+        VlcClock,
+        None,
+        move |m: &PlayerModel| {
+            let _ = tx.send(m.clone());
+        },
+        |_| {},
+    )
+    .expect("libvlc starts");
+    player.send(Intent::Open {
+        items: vec![fixture("two_seconds.mkv")],
+        start: 0,
+    });
+    wait_for(&rx, Duration::from_secs(8), "it ends", |m| {
+        m.status == Status::Ended
+    });
+    assert!(
+        surface.setups.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "libvlc asked the surface for a video output"
+    );
+}

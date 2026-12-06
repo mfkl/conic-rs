@@ -14,6 +14,7 @@
 pub mod android;
 mod clock;
 mod engine;
+pub mod gl;
 mod machine;
 mod media;
 pub mod resume;

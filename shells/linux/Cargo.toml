@@ -1,0 +1,29 @@
+[package]
+name = "conic-linux"
+description = "Linux shell: GTK 4 and libadwaita window, libvlc video through OpenGL"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-2.0-or-later"
+publish = false
+
+# Its own workspace: Cargo workspaces cannot reach outside their folder, so
+# the core crates are path dependencies.
+[workspace]
+resolver = "3"
+
+[[bin]]
+name = "conic"
+path = "src/main.rs"
+
+[dependencies]
+icons = { path = "../../core/icons" }
+player = { path = "../../core/player" }
+presenters = { path = "../../core/presenters" }
+# GTK 4.14 and libadwaita 1.5: Ubuntu 24.04 and Debian 13 have them.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gl = "0.14"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
