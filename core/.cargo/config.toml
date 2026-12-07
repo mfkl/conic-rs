@@ -9,3 +9,6 @@ runner = "../engine/with-libvlc.cmd"
 
 [target.x86_64-win7-windows-msvc]
 runner = "../engine/with-libvlc.cmd"
+
+[target.aarch64-apple-darwin]
+runner = ["../engine/with-libvlc-macos.sh", "macos-arm64"]

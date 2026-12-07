@@ -37,3 +37,41 @@ abi = "x86_64"
 file = "libvlc-android-x86_64.tar.gz"
 mirror = "https://github.com/mfkl/conic-rs/releases/download/libvlc-a446f1d5/libvlc-android-x86_64.tar.gz"
 sha512 = "d599fee033e4ec47cb4f2db277309d486db839988237dcd6cccdb838149ca5337318a85c8c2edf65eb9c9b86f57ff7f1b9e609622ab02e258cf20230708b850e"
+
+[macos-arm64]
+# VideoLAN's nightly macOS SDK tarball, the same VLC commit as win64; its
+# include/vlc/libvlc*.h are byte-identical to the pin. Staged as lib/ with
+vlc_commit = "a446f1d5"
+file = "vlc-macos-sdk-4.0.0-dev-arm64-a446f1d5.tar.gz"
+url = "https://artifacts.videolan.org/vlc/nightly-macos-arm64/20261203-0432/vlc-macos-sdk-4.0.0-dev-arm64-a446f1d5.tar.gz"
+sha512 = "5c309bf32339cea62f4fba1b13342c3d130bd94024cb203775bbfc60cca929c9f9353c6c13c83dd3222ed8515d8b88ace45b43e8e62c01d29ee2a8bcc0fadbd6"
+
+[ios]
+# VLCKit 4's dev xcframework (VLCKit b6c74182c7, 4.0.0a27), whose VLCKit
+# framework exports the libvlc C API with libvlc and the plugins built in.
+# No VLCKit was built at a446f1d5: this one is VLC 18011914a plus VLCKit's
+# libvlc/patches (libvlc_get_changeset() says ddad448d21). a446f1d5..18011914a
+# changes nothing in include/vlc/ or lib/. Staged: the ios-arm64 and
+# ios-arm64_x86_64-simulator slices only (no dSYMs), as
+# VLCKit.xcframework, plus include/vlc from its Headers/vlc. Built for iOS 15
+# and later. What differs from the pin (`fetch.py ios --check-headers` allows
+# exactly this):
+# - libvlc_media.h declares, and the framework exports, VLCKit's
+#   libvlc_media_cookie_jar_store and _clear (patch 0004), on top of the
+#   pinned API.
+# - libvlc_version.h lacks the LIBVLC_ABI_VERSION_* defines; the binary's
+#   libvlc_abi_version() still returns 0x040c0000, ABI 12.0.0 like the pin.
+# - The framework also exports libvlc's internal entry points (libvlc_Internal*,
+#   libvlc_Quit, libvlc_SetExitHandler), which no header declares.
+vlc_commit = "ddad448d21"
+file = "VLCKit-4.0-20261204-0758.zip"
+url = "https://artifacts.videolan.org/VLCKit/dev-artifacts-VLCKit/VLCKit-4.0-20261204-0758.zip"
+sha512 = "d60248938aa79e461f7b46c4cc1d6ba5457ae518d5bdb0b89f20b4dedc089be6bc81b779fa2571a7792f53f7d0fbf77155b4bf50a2c98530b299ead83d5c7fcd"
+slices = ["ios-arm64", "ios-arm64_x86_64-simulator"]
+headers_differ = ["libvlc_media.h", "libvlc_version.h"]
+extra_exports = [
+  "libvlc_media_cookie_jar_store", "libvlc_media_cookie_jar_clear",
+  "libvlc_InternalAddIntf", "libvlc_InternalCleanup", "libvlc_InternalCreate",
+  "libvlc_InternalDestroy", "libvlc_InternalHttpBearerStore", "libvlc_InternalInit",
+  "libvlc_InternalPlay", "libvlc_Quit", "libvlc_SetExitHandler",
+]
