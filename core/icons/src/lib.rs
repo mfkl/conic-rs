@@ -87,6 +87,10 @@ impl Layer {
     pub fn commands(&self) -> Vec<Command> {
         parse(self.data).unwrap_or_default()
     }
+
+    pub fn curves(&self) -> Vec<Command> {
+        without_arcs(&self.commands())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -290,5 +294,127 @@ impl Reader<'_> {
                 at: start,
                 what: "number expected",
             })
+    }
+}
+
+/// `commands` with each [`Command::ArcTo`] replaced by cubic curves, one per
+/// quarter turn at most, after the SVG spec's endpoint-to-center conversion
+/// (SVG 1.1, appendix F.6). A zero radius makes a line, as in SVG.
+pub fn without_arcs(commands: &[Command]) -> Vec<Command> {
+    let mut out = Vec::with_capacity(commands.len());
+    let (mut at, mut start) = (Point::default(), Point::default());
+    for &c in commands {
+        match c {
+            Command::MoveTo { to } => {
+                (at, start) = (to, to);
+                out.push(c);
+            }
+            Command::LineTo { to } | Command::CubicTo { to, .. } => {
+                at = to;
+                out.push(c);
+            }
+            Command::ArcTo {
+                radius,
+                rotation,
+                large_arc,
+                sweep,
+                to,
+            } => {
+                arc_to_cubics(at, radius, rotation, large_arc, sweep, to, &mut out);
+                at = to;
+            }
+            Command::Close => {
+                at = start;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn arc_to_cubics(
+    from: Point,
+    radius: Point,
+    rotation: f32,
+    large_arc: bool,
+    sweep: bool,
+    to: Point,
+    out: &mut Vec<Command>,
+) {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    if from == to {
+        return;
+    }
+    let (mut rx, mut ry) = (f64::from(radius.x).abs(), f64::from(radius.y).abs());
+    if rx == 0.0 || ry == 0.0 {
+        out.push(Command::LineTo { to });
+        return;
+    }
+    let (x1, y1, x2, y2) = (
+        f64::from(from.x),
+        f64::from(from.y),
+        f64::from(to.x),
+        f64::from(to.y),
+    );
+    let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
+    let (dx, dy) = ((x1 - x2) / 2.0, (y1 - y2) / 2.0);
+    let (x1p, y1p) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    let scale = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if scale > 1.0 {
+        rx *= scale.sqrt();
+        ry *= scale.sqrt();
+    }
+    let num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
+    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
+    let mut k = (num / den).max(0.0).sqrt();
+    if large_arc == sweep {
+        k = -k;
+    }
+    let (cxp, cyp) = (k * rx * y1p / ry, -k * ry * x1p / rx);
+    let (cx, cy) = (
+        cos * cxp - sin * cyp + (x1 + x2) / 2.0,
+        sin * cxp + cos * cyp + (y1 + y2) / 2.0,
+    );
+    let angle = |ux: f64, uy: f64| uy.atan2(ux);
+    let start = angle((x1p - cxp) / rx, (y1p - cyp) / ry);
+    let end = angle((-x1p - cxp) / rx, (-y1p - cyp) / ry);
+    let mut delta = end - start;
+    if sweep && delta < 0.0 {
+        delta += TAU;
+    } else if !sweep && delta > 0.0 {
+        delta -= TAU;
+    }
+    if delta.abs() < 1e-9 {
+        return;
+    }
+
+    // Each piece spans at most a quarter turn: a cubic with control arms of
+    // 4/3 tan(θ/4) stays within 0.03% of the circle there.
+    let pieces = (delta.abs() / FRAC_PI_2).ceil().max(1.0) as usize;
+    let step = delta / pieces as f64;
+    let arm = 4.0 / 3.0 * (step / 4.0).tan();
+    let point = |t: f64| {
+        let (s, c) = t.sin_cos();
+        (rx * c, ry * s)
+    };
+    let derivative = |t: f64| {
+        let (s, c) = t.sin_cos();
+        (-rx * s, ry * c)
+    };
+    let place = |(x, y): (f64, f64)| Point {
+        x: (cos * x - sin * y + cx) as f32,
+        y: (sin * x + cos * y + cy) as f32,
+    };
+    let mut t = start;
+    for i in 0..pieces {
+        let t2 = t + step;
+        let (p1, d1) = (point(t), derivative(t));
+        let (p2, d2) = (point(t2), derivative(t2));
+        let c1 = place((p1.0 + arm * d1.0, p1.1 + arm * d1.1));
+        let c2 = place((p2.0 - arm * d2.0, p2.1 - arm * d2.1));
+        let end = if i + 1 == pieces { to } else { place(p2) };
+        out.push(Command::CubicTo { c1, c2, to: end });
+        t = t2;
     }
 }
