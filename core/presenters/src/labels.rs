@@ -19,6 +19,7 @@ pub const FULL_SCREEN: &str = "Full screen";
 pub const EXIT_FULL_SCREEN: &str = "Exit full screen";
 pub const MORE: &str = "More options";
 pub const OPEN: &str = "Open";
+pub const OPEN_HINT_TOUCH: &str = "Open a file to play it";
 /// The name of the system's notification channel (Android) for playback.
 pub const PLAYBACK: &str = "Playback";
 
