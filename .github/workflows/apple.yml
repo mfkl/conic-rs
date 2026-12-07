@@ -1,0 +1,107 @@
+name: apple
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CONIC_LIBVLC_CACHE: ${{ github.workspace }}/.libvlc-cache
+
+jobs:
+  apps:
+    name: xcframework, macOS app, iOS app (simulator)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-apple-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        run: |
+          python engine/fetch.py macos-arm64 --check-headers
+          python engine/fetch.py ios --check-headers
+      - name: Install the pinned Rust toolchain and Apple targets
+        working-directory: core
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Build the xcframework
+        run: core/ffi/apple/build-xcframework.sh
+      - name: Lint the apps' Swift
+        run: >
+          xcrun swift-format lint --strict --recursive --configuration shells/apple/.swift-format
+          shells/apple/Shared shells/apple/macOS shells/apple/iOS
+      - name: Generate the Xcode project
+        working-directory: shells/apple
+        run: |
+          command -v xcodegen > /dev/null || brew install xcodegen
+          xcodegen generate
+      - name: Build the macOS app
+        working-directory: shells/apple
+        run: >
+          xcodebuild build -project Conic.xcodeproj -scheme ConicMac -configuration Debug
+          -destination 'generic/platform=macOS' -derivedDataPath build/DerivedData
+      - name: Build the iOS app for the simulator
+        working-directory: shells/apple
+        run: >
+          xcodebuild build -project Conic.xcodeproj -scheme ConicIOS -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData
+          CODE_SIGNING_ALLOWED=NO
+      - name: Pack the core and the apps
+        run: |
+          mkdir -p dist
+          (cd core/ffi/apple && zip -qry ../../../dist/conic-core-apple.zip \
+            build/ConicCoreFFI.xcframework Sources/ConicCore/ConicCore.swift)
+          products=shells/apple/build/DerivedData/Build/Products
+          ditto -c -k --keepParent "$products/Debug/Conic.app" dist/Conic-macOS.zip
+          ditto -c -k --keepParent "$products/Debug-iphonesimulator/Conic.app" dist/Conic-iOS-simulator.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conic-core-apple
+          path: dist/conic-core-apple.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conic-apple-apps
+          path: |
+            dist/Conic-macOS.zip
+            dist/Conic-iOS-simulator.zip
+          if-no-files-found: error
+
+  core-test:
+    name: cargo test (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: .libvlc-cache
+          key: libvlc-macos-arm64-${{ hashFiles('engine/libvlc.toml') }}
+      - name: Stage libvlc
+        run: python engine/fetch.py macos-arm64 --check-headers
+      - name: Install the pinned Rust toolchain
+        working-directory: core
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Test
+        working-directory: core
+        run: cargo test --workspace --locked
