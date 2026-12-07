@@ -1,3 +1,8 @@
 [bindings.kotlin]
 package_name = "org.videolan.conic.core"
 cdylib_name = "conic_ffi"
+
+[bindings.swift]
+module_name = "ConicCore"
+ffi_module_name = "ConicCoreFFI"
+ffi_module_filename = "ConicCoreFFI"

@@ -4,17 +4,22 @@
 //!
 //! Video never crosses the bindings. On Android the shell hands its
 //! `Surface` to [`android`]'s one JNI entry point, then tells the session
-//! with [`PlayerSession::surface_attached`].
+//! with [`PlayerSession::surface_attached`]. On macOS and iOS the shell
+//! hands its `NSView` or `UIView` to [`PlayerSession::with_view`].
 
 use std::sync::{Arc, Mutex};
 
 use player::resume::FileStore;
 use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
 use player::{Clock, EngineError};
+use presenters::overlay as o;
 use presenters::{PlayerIntent, PlayerPresenter, PlayerScreenState};
 
 #[cfg(target_os = "android")]
 pub mod android;
+pub mod overlay;
+
+pub use overlay::{Control, Drag, Part};
 
 uniffi::setup_scaffolding!();
 
@@ -231,13 +236,33 @@ pub struct PlayerScreen {
     pub subtitle_tracks: Vec<TrackOption>,
     pub video_size: Option<VideoSize>,
     pub error_text: Option<String>,
+    pub placeholder: Option<String>,
+    pub open_action: Option<String>,
     pub now_playing: NowPlaying,
     pub volume: Volume,
+    pub controls: Vec<Control>,
+    pub drag: Option<Drag>,
 }
 
-impl From<PlayerScreenState> for PlayerScreen {
-    fn from(s: PlayerScreenState) -> Self {
+fn open_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        presenters::desktop::labels::OPEN_HINT_MAC
+    } else if cfg!(any(target_os = "ios", target_os = "android")) {
+        presenters::labels::OPEN_HINT_TOUCH
+    } else {
+        presenters::desktop::labels::OPEN_HINT
+    }
+}
+
+impl PlayerScreen {
+    fn new(s: &PlayerScreenState, drag: Option<o::Drag>, full_screen: bool) -> Self {
+        let controls = overlay::controls(s, full_screen);
+        let level = o::volume_level(s, drag);
+        let s = s.clone();
         use presenters::PlaybackStatus as P;
+        use presenters::desktop::labels as dl;
+        let placeholder = dl::placeholder(&s, open_hint()).map(str::to_owned);
+        let open_action = dl::open_action(&s).map(str::to_owned);
         let tracks = |v: Vec<presenters::TrackOption>| {
             v.into_iter()
                 .map(|t| TrackOption {
@@ -273,9 +298,11 @@ impl From<PlayerScreenState> for PlayerScreen {
                 height: v.height,
             }),
             error_text: s.error_text,
+            placeholder,
+            open_action,
             volume: Volume {
                 percent: s.volume.percent,
-                level: s.volume.level,
+                level,
                 muted: s.volume.muted,
                 icon: match s.volume.icon {
                     presenters::VolumeIcon::Muted => VolumeIcon::Muted,
@@ -291,6 +318,8 @@ impl From<PlayerScreenState> for PlayerScreen {
                 presenters::NowPlaying::Playing => NowPlaying::Playing,
                 presenters::NowPlaying::Paused => NowPlaying::Paused,
             },
+            controls,
+            drag: drag.map(Drag::from),
         }
     }
 }
@@ -377,10 +406,55 @@ impl From<PlatformOutput> for platform::Output {
     }
 }
 
+/// The latest screen state, and what the shell adds to it.
+#[derive(Default)]
+struct Shown {
+    state: Option<PlayerScreenState>,
+    drag: Option<o::Drag>,
+    full_screen: bool,
+}
+
+struct Screens {
+    observer: Arc<dyn ScreenObserver>,
+    shown: Mutex<Shown>,
+}
+
+impl Screens {
+    /// Change what is shown and send the screen again, in order with the
+    /// player thread's.
+    fn update<R>(&self, f: impl FnOnce(&mut Shown) -> R) -> R {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let result = f(&mut shown);
+        if let Some(state) = &shown.state {
+            self.observer
+                .on_screen(PlayerScreen::new(state, shown.drag, shown.full_screen));
+        }
+        result
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&Shown) -> R) -> R {
+        f(&self.shown.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn enabled(&self, part: o::Part) -> bool {
+        self.read(|shown| {
+            shown.state.as_ref().is_some_and(|state| {
+                o::Controls {
+                    state,
+                    full_screen: shown.full_screen,
+                    can_go_back: false,
+                }
+                .enabled(part)
+            })
+        })
+    }
+}
+
 /// One player: its thread, libvlc instance and video surface.
 #[derive(uniffi::Object)]
 pub struct PlayerSession {
     presenter: PlayerPresenter,
+    screens: Arc<Screens>,
     #[cfg(target_os = "android")]
     surface_id: u64,
 }
@@ -398,33 +472,18 @@ impl PlayerSession {
         state_dir: Option<String>,
     ) -> Result<Arc<Self>, CoreError> {
         #[cfg(target_os = "android")]
-        let (surface_id, surface) = android::register();
-        let options = VlcOptions {
-            args: libvlc_args,
-            #[cfg(target_os = "android")]
-            video: VideoOutput::Android(surface),
-            #[cfg(not(target_os = "android"))]
-            video: VideoOutput::Own,
-        };
-        let store =
-            state_dir.map(|dir| FileStore::new(std::path::Path::new(&dir).join("session.json")));
-        let requests = observer.clone();
-        let presenter = PlayerPresenter::start(
-            move |sink| VlcEngine::new(sink, options),
-            VlcClock,
-            store,
-            move |state| observer.on_screen(state.into()),
-            move |request| requests.on_request(request.into()),
-        )?;
-        // No surface until the shell's SurfaceView exists: loads wait for it.
-        #[cfg(target_os = "android")]
-        presenter.send(PlayerIntent::VideoSurface { attached: false });
-        presenter.restore();
-        Ok(Arc::new(PlayerSession {
-            presenter,
-            #[cfg(target_os = "android")]
-            surface_id,
-        }))
+        {
+            let (surface_id, surface) = android::register();
+            Self::start(
+                observer,
+                libvlc_args,
+                state_dir,
+                VideoOutput::Android(surface),
+                surface_id,
+            )
+        }
+        #[cfg(not(target_os = "android"))]
+        Self::start(observer, libvlc_args, state_dir, VideoOutput::Own)
     }
 
     /// The id to pass to the JNI `attach` entry point with the `Surface`.
@@ -508,13 +567,96 @@ impl PlayerSession {
         self.send(PlayerIntent::ToggleMute);
     }
 
-    /// Call after handing the new `Surface` to the JNI `attach` entry point.
+    /// Press a button the core acts on: playback and mute.
+    pub fn press(&self, part: Part) {
+        let part = part.into();
+        if self.screens.enabled(part)
+            && let Some(intent) = o::press(part)
+        {
+            self.send(intent);
+        }
+    }
+
+    /// Follow a drag of the slider `part` to `value` in [0, 1]: the volume
+    /// changes as it goes, the seek waits for [`Self::end_drag`].
+    pub fn drag(&self, part: Part, value: f32) {
+        let part = part.into();
+        if !self.screens.enabled(part) {
+            return;
+        }
+        let Some((drag, intent)) = o::Drag::to(part, value) else {
+            return;
+        };
+        self.screens.update(|s| s.drag = Some(drag));
+        if let Some(intent) = intent {
+            self.send(intent);
+        }
+    }
+
+    pub fn end_drag(&self) {
+        let intent = self
+            .screens
+            .update(|s| s.drag.take()?.end(s.state.as_ref()?));
+        if let Some(intent) = intent {
+            self.send(intent);
+        }
+    }
+
+    /// Whether the window is in full screen, which the shell owns.
+    pub fn set_full_screen(&self, full_screen: bool) {
+        self.screens.update(|s| s.full_screen = full_screen);
+    }
+
+    pub fn key(&self, key: Key, modifiers: Modifiers) -> KeyResult {
+        use presenters::desktop::{self as d, KeyAction as A};
+        let key = match key {
+            Key::Space => d::Key::Space,
+            Key::Left => d::Key::Left,
+            Key::Right => d::Key::Right,
+            Key::Up => d::Key::Up,
+            Key::Down => d::Key::Down,
+            Key::Escape => d::Key::Escape,
+            Key::Backspace => d::Key::Backspace,
+            Key::Letter { letter } => match letter.chars().next() {
+                Some(c) if letter.chars().count() == 1 && c.is_ascii_alphabetic() => {
+                    d::Key::Letter(c.to_ascii_uppercase())
+                }
+                _ => return KeyResult::Unhandled,
+            },
+        };
+        let mods = d::Modifiers {
+            ctrl: modifiers.command,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+        };
+        let ctx = d::KeyContext {
+            screen: d::Screen::Player,
+            full_screen: self.screens.read(|s| s.full_screen),
+        };
+        match d::key_action(key, mods, ctx) {
+            None => KeyResult::Unhandled,
+            Some(A::Player(intent)) => {
+                self.send(intent);
+                KeyResult::Handled
+            }
+            Some(A::ToggleFullScreen) => KeyResult::ToggleFullScreen,
+            Some(A::ExitFullScreen) => KeyResult::ExitFullScreen,
+            Some(A::Back) => KeyResult::Back,
+            Some(A::OpenFiles) => KeyResult::OpenFiles,
+            Some(A::OpenFolder) => KeyResult::OpenFolder,
+        }
+    }
+
+    /// Call after handing the new `Surface` to the JNI `attach` entry point
+    /// (Android), or when the app comes back to the foreground (iOS).
     pub fn surface_attached(&self) {
         self.send(PlayerIntent::VideoSurface { attached: true });
     }
 
-    /// Call from `surfaceDestroyed`: returns once libvlc stopped rendering to
-    /// the surface (or after 2 s).
+    /// Call from `surfaceDestroyed` (Android), or when the app goes to the
+    /// background (iOS, which forbids rendering there): playing media goes
+    /// on without video. On Android, returns once libvlc stopped rendering
+    /// to the surface (or after 2 s).
     pub fn surface_destroyed(&self) {
         self.send(PlayerIntent::VideoSurface { attached: false });
         #[cfg(target_os = "android")]
@@ -522,7 +664,66 @@ impl PlayerSession {
     }
 }
 
+// Its own block: UniFFI exports every method of a block, whatever its cfg.
+#[cfg(target_vendor = "apple")]
+#[uniffi::export]
 impl PlayerSession {
+    /// libvlc adds its own view inside it. Keep `view` alive, unretained by
+    /// the core, as long as the session.
+    #[uniffi::constructor]
+    pub fn with_view(
+        observer: Arc<dyn ScreenObserver>,
+        libvlc_args: Vec<String>,
+        state_dir: Option<String>,
+        view: u64,
+    ) -> Result<Arc<Self>, CoreError> {
+        Self::start(
+            observer,
+            libvlc_args,
+            state_dir,
+            VideoOutput::NsObject(view as usize),
+        )
+    }
+}
+
+impl PlayerSession {
+    fn start(
+        observer: Arc<dyn ScreenObserver>,
+        libvlc_args: Vec<String>,
+        state_dir: Option<String>,
+        video: VideoOutput,
+        #[cfg(target_os = "android")] surface_id: u64,
+    ) -> Result<Arc<Self>, CoreError> {
+        let options = VlcOptions {
+            args: libvlc_args,
+            video,
+        };
+        let store =
+            state_dir.map(|dir| FileStore::new(std::path::Path::new(&dir).join("session.json")));
+        let screens = Arc::new(Screens {
+            observer: observer.clone(),
+            shown: Mutex::default(),
+        });
+        let shown = screens.clone();
+        let presenter = PlayerPresenter::start(
+            move |sink| VlcEngine::new(sink, options),
+            VlcClock,
+            store,
+            move |state| shown.update(|s| s.state = Some(state)),
+            move |request| observer.on_request(request.into()),
+        )?;
+        // No surface until the shell's SurfaceView exists: loads wait for it.
+        #[cfg(target_os = "android")]
+        presenter.send(PlayerIntent::VideoSurface { attached: false });
+        presenter.restore();
+        Ok(Arc::new(PlayerSession {
+            presenter,
+            screens,
+            #[cfg(target_os = "android")]
+            surface_id,
+        }))
+    }
+
     fn send(&self, intent: PlayerIntent) {
         self.presenter.send(intent);
     }
@@ -590,4 +791,151 @@ pub fn panic_for_test(on_core_thread: bool) {
     } else {
         panic!("panic_for_test on the calling thread");
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum Key {
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    Escape,
+    Backspace,
+    Letter { letter: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Modifiers {
+    pub command: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum KeyResult {
+    Unhandled,
+    Handled,
+    ToggleFullScreen,
+    ExitFullScreen,
+    Back,
+    OpenFiles,
+    OpenFolder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DesktopLabels {
+    pub app_name: String,
+    pub open_files: String,
+    pub open_folder: String,
+    pub full_screen: String,
+    pub exit_full_screen: String,
+    pub media_files: String,
+}
+
+#[uniffi::export]
+pub fn desktop_labels() -> DesktopLabels {
+    use presenters::desktop::labels as l;
+    DesktopLabels {
+        app_name: l::APP_NAME.to_owned(),
+        open_files: l::menu_title(l::OPEN_FILES).to_owned(),
+        open_folder: l::menu_title(l::OPEN_FOLDER).to_owned(),
+        full_screen: l::menu_title(l::FULL_SCREEN).to_owned(),
+        exit_full_screen: l::menu_title(l::EXIT_FULL_SCREEN).to_owned(),
+        media_files: l::MEDIA_FILES.to_owned(),
+    }
+}
+
+#[uniffi::export]
+pub fn window_title(title: String) -> String {
+    presenters::desktop::labels::titled(&title)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct IconPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
+pub enum PathCommand {
+    MoveTo {
+        to: IconPoint,
+    },
+    LineTo {
+        to: IconPoint,
+    },
+    CubicTo {
+        c1: IconPoint,
+        c2: IconPoint,
+        to: IconPoint,
+    },
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LineCap {
+    Round,
+    Flat,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum LineJoin {
+    Round,
+    Miter,
+    Bevel,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct IconLayer {
+    pub commands: Vec<PathCommand>,
+    pub fill: bool,
+    pub stroke: f32,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub even_odd: bool,
+}
+
+#[uniffi::export]
+pub fn icon(name: String) -> Vec<IconLayer> {
+    let Some(icon) = icons::ALL.iter().find(|i| i.name == name) else {
+        return Vec::new();
+    };
+    let point = |p: icons::Point| IconPoint { x: p.x, y: p.y };
+    icon.layers
+        .iter()
+        .map(|layer| IconLayer {
+            commands: layer
+                .curves()
+                .into_iter()
+                .filter_map(|c| {
+                    Some(match c {
+                        icons::Command::MoveTo { to } => PathCommand::MoveTo { to: point(to) },
+                        icons::Command::LineTo { to } => PathCommand::LineTo { to: point(to) },
+                        icons::Command::CubicTo { c1, c2, to } => PathCommand::CubicTo {
+                            c1: point(c1),
+                            c2: point(c2),
+                            to: point(to),
+                        },
+                        icons::Command::Close => PathCommand::Close,
+                        icons::Command::ArcTo { .. } => return None,
+                    })
+                })
+                .collect(),
+            fill: layer.fill,
+            stroke: layer.stroke,
+            cap: match layer.cap {
+                icons::Cap::Round => LineCap::Round,
+                icons::Cap::Flat => LineCap::Flat,
+                icons::Cap::Square => LineCap::Square,
+            },
+            join: match layer.join {
+                icons::Join::Round => LineJoin::Round,
+                icons::Join::Miter => LineJoin::Miter,
+                icons::Join::Bevel => LineJoin::Bevel,
+            },
+            even_odd: layer.even_odd,
+        })
+        .collect()
 }

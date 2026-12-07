@@ -19,17 +19,54 @@ fn main() {
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target = env::var("TARGET").unwrap();
 
+    let dist = || {
+        env::var_os("LIBVLC_DIR")
+            .map(PathBuf::from)
+            .expect("vlc-sys: LIBVLC_DIR is unset; build from core/ so .cargo/config.toml applies")
+    };
+
+    if os == "ios" {
+        // VLCKit's xcframework: libvlc and its plugins are inside the
+        // VLCKit framework, which exports the libvlc C API.
+        let slice = if target.ends_with("-sim") {
+            "ios-arm64_x86_64-simulator"
+        } else {
+            "ios-arm64"
+        };
+        let framework_dir = dist().join("ios").join("VLCKit.xcframework").join(slice);
+        if !framework_dir
+            .join("VLCKit.framework")
+            .join("VLCKit")
+            .exists()
+        {
+            panic!(
+                "vlc-sys: {} has no VLCKit.framework; run `python engine/fetch.py ios` from the repo root",
+                framework_dir.display()
+            );
+        }
+        println!(
+            "cargo:rerun-if-changed={}",
+            dist().join("ios").join("PIN").display()
+        );
+        println!(
+            "cargo:rustc-link-search=framework={}",
+            framework_dir.display()
+        );
+        println!("cargo:rustc-link-lib=framework=VLCKit");
+        println!("cargo:lib_dir={}", framework_dir.display());
+        return;
+    }
+
     // (staged platform, file the linker reads, library name)
     let (platform, link_file, link_name) = match (os.as_str(), target_env.as_str(), arch.as_str()) {
         ("windows", "msvc", "x86_64") => ("win64", "libvlc.lib", "libvlc"),
         ("android", _, "aarch64") => ("android-arm64-v8a", "libvlc.so", "vlc"),
         ("android", _, "x86_64") => ("android-x86_64", "libvlc.so", "vlc"),
+        ("macos", _, "aarch64") => ("macos-arm64", "libvlc.dylib", "vlc"),
         _ => panic!("vlc-sys: no pinned libvlc for target {target} yet (see engine/libvlc.toml)"),
     };
 
-    let dist = env::var_os("LIBVLC_DIR")
-        .map(PathBuf::from)
-        .expect("vlc-sys: LIBVLC_DIR is unset; build from core/ so .cargo/config.toml applies");
+    let dist = dist();
     let lib_dir = dist.join(platform).join("lib");
     if !lib_dir.join(link_file).exists() {
         panic!(

@@ -6,6 +6,7 @@ use crate::PlayerScreenState;
 
 pub const APP_NAME: &str = "Conic";
 pub const OPEN_HINT: &str = "Drop files or a folder here, or press Ctrl+O to open a file";
+pub const OPEN_HINT_MAC: &str = "Drop files here, or press \u{2318}O to open a file";
 /// The button under [`OPEN_HINT`].
 pub const OPEN_BUTTON: &str = "Open file\u{2026}";
 pub const OPEN_FILES: &str = "Open file\u{2026}\tCtrl+O";
@@ -36,11 +37,19 @@ pub fn titled(what: &str) -> String {
 /// What the empty video area says: the error, or how to open a file while
 /// nothing is loaded; nothing otherwise.
 pub fn video_placeholder(state: &PlayerScreenState) -> Option<&str> {
+    placeholder(state, OPEN_HINT)
+}
+
+pub fn placeholder<'a>(state: &'a PlayerScreenState, hint: &'a str) -> Option<&'a str> {
     match (&state.error_text, state.status) {
         (Some(error), _) => Some(error),
-        (None, crate::PlaybackStatus::Idle) => Some(OPEN_HINT),
+        (None, crate::PlaybackStatus::Idle) => Some(hint),
         _ => None,
     }
+}
+
+pub fn menu_title(item: &str) -> &str {
+    item.split('\t').next().unwrap_or(item)
 }
 
 /// The button the empty video area offers, with [`video_placeholder`]'s
@@ -68,5 +77,14 @@ mod tests {
         let opening = present(p.model());
         assert_eq!(opening.status, PlaybackStatus::Loading);
         assert_eq!(open_action(&opening), None);
+        assert_eq!(placeholder(&idle, OPEN_HINT_MAC), Some(OPEN_HINT_MAC));
+        assert_eq!(placeholder(&opening, OPEN_HINT_MAC), None);
+    }
+
+    #[test]
+    fn menu_titles_drop_the_shortcut() {
+        assert_eq!(menu_title(OPEN_FILES), "Open file\u{2026}");
+        assert_eq!(menu_title(EXIT_FULL_SCREEN), "Exit full screen");
+        assert_eq!(menu_title("Plain"), "Plain");
     }
 }

@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 vlc-sys = { path = "vlc-sys" }
 platform = { path = "platform" }
+icons = { path = "icons" }
 library = { path = "library" }
 player = { path = "player" }
 serde = { version = "1", features = ["derive"] }

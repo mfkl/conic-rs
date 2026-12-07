@@ -6,6 +6,9 @@
     python engine/fetch.py win64 --check-headers also fail if the staged headers differ
                                                  from core/vlc-sys/include/vlc
     python engine/fetch.py android-x86_64        the same for an Android ABI
+    python engine/fetch.py macos-arm64           the macOS SDK; also ios
+                                                 (VLCKit's xcframework): see apple.py, whose
+                                                 --check-headers also checks the exports
 
 Pins live in engine/libvlc.toml. Archives are cached by SHA-512 in
 $CONIC_LIBVLC_CACHE (default: %LOCALAPPDATA%/conic-rs/libvlc or
@@ -36,11 +39,13 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
+import apple
+
 ENGINE = Path(__file__).resolve().parent
 REPO = ENGINE.parent
 DIST = ENGINE / "dist"
 BINDINGS_HEADERS = REPO / "core" / "vlc-sys" / "include" / "vlc"
-SUPPORTED = ("win64", "android-arm64-v8a", "android-x86_64")
+SUPPORTED = ("win64", "android-arm64-v8a", "android-x86_64", *apple.PLATFORMS)
 
 
 def cache_dir() -> Path:
@@ -212,13 +217,19 @@ def main() -> None:
         tmp = DIST / f".{args.platform}.tmp"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        (stage_win64 if args.platform == "win64" else stage_android)(archive, pin, tmp)
+        if args.platform in apple.PLATFORMS:
+            apple.stage(args.platform, archive, pin, tmp)
+        else:
+            (stage_win64 if args.platform == "win64" else stage_android)(archive, pin, tmp)
         (tmp / "PIN").write_text(pin["sha512"] + "\n")
         shutil.rmtree(out, ignore_errors=True)
         tmp.replace(out)
         print(f"fetch: staged {pin['file']} at {out}")
 
-    if args.check_headers and not check_headers(out / "include" / "vlc"):
+    if args.check_headers and args.platform in apple.PLATFORMS:
+        if not apple.check(args.platform, pin, out):
+            sys.exit(1)
+    elif args.check_headers and not check_headers(out / "include" / "vlc"):
         sys.exit(1)
 
 

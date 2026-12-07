@@ -35,6 +35,10 @@ pub enum VideoOutput {
     Own,
     /// Render into this Win32 window (an `HWND`).
     Hwnd(isize),
+    /// Render into this AppKit `NSView` or UIKit `UIView` (a pointer to it).
+    /// libvlc adds its own video view inside; the shell keeps the view
+    /// alive as long as the engine.
+    NsObject(usize),
     /// Render into whatever `ANativeWindow` the shell attached.
     #[cfg(target_os = "android")]
     Android(Arc<AndroidSurface>),
@@ -45,6 +49,7 @@ impl std::fmt::Debug for VideoOutput {
         match self {
             VideoOutput::Own => f.write_str("Own"),
             VideoOutput::Hwnd(h) => write!(f, "Hwnd({h:#x})"),
+            VideoOutput::NsObject(v) => write!(f, "NsObject({v:#x})"),
             #[cfg(target_os = "android")]
             VideoOutput::Android(_) => f.write_str("Android"),
         }
@@ -405,6 +410,12 @@ unsafe fn create_player(
         // The shell handles mouse and keys over the video, not libvlc.
         VideoOutput::Hwnd(hwnd) => unsafe {
             sys::libvlc_media_player_set_hwnd(player, *hwnd as *mut c_void);
+            sys::libvlc_video_set_mouse_input(player, 0);
+            sys::libvlc_video_set_key_input(player, 0);
+        },
+        // SAFETY: player is valid; the shell keeps the view alive.
+        VideoOutput::NsObject(view) => unsafe {
+            sys::libvlc_media_player_set_nsobject(player, *view as *mut c_void);
             sys::libvlc_video_set_mouse_input(player, 0);
             sys::libvlc_video_set_key_input(player, 0);
         },

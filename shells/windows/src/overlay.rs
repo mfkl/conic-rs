@@ -1,10 +1,9 @@
-//! What the two overlays over the video share: their parts, hit testing,
-//! the view they draw from, and the drawing of buttons and sliders, after
-//! Conic's `ControlBar`. Coordinates are DIPs; the layered surface scales
-//! them.
+//! What the two overlays over the video share: the view they draw from,
+//! and the drawing of buttons and sliders, after Conic's `ControlBar`.
+//! Coordinates are DIPs; the layered surface scales them.
 
-use player::Timepoint;
-use presenters::{PlayerScreenState, VolumeIcon};
+use presenters::PlayerScreenState;
+use presenters::overlay::{self, Controls, Drag, Hit, Part, Rect};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
@@ -22,70 +21,9 @@ const PRESSED: D2D1_COLOR_F = color(1.0, 1.0, 1.0, 0.26);
 /// VLC's orange.
 pub const ACCENT: D2D1_COLOR_F = color(1.0, 0.533, 0.0, 1.0);
 
-/// Every control drawn over the video, in both overlays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part {
-    // The top overlay.
-    Back,
-    More,
-    // The control bar.
-    Seek,
-    Tracks,
-    SkipBack,
-    Previous,
-    PlayPause,
-    Next,
-    SkipForward,
-    Mute,
-    Volume,
-    FullScreen,
-}
-
-/// Where a part is, and where it takes the pointer (`area`, larger than the
-/// drawn `rect` for sliders).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Hit {
-    pub part: Part,
-    pub rect: D2D_RECT_F,
-    pub area: D2D_RECT_F,
-}
-
-impl Hit {
-    pub fn new(part: Part, rect: D2D_RECT_F) -> Self {
-        Hit {
-            part,
-            rect,
-            area: rect,
-        }
-    }
-
-    pub fn center(&self) -> (f32, f32) {
-        (
-            (self.rect.left + self.rect.right) / 2.0,
-            (self.rect.top + self.rect.bottom) / 2.0,
-        )
-    }
-}
-
-/// The part under a point.
-pub fn hit_at(hits: &[Hit], x: f32, y: f32) -> Option<Part> {
-    hits.iter()
-        .find(|h| x >= h.area.left && x < h.area.right && y >= h.area.top && y < h.area.bottom)
-        .map(|h| h.part)
-}
-
-/// A slider's value in [0, 1] for a point `x`.
-pub fn slider_value(hits: &[Hit], part: Part, x: f32) -> f32 {
-    hits.iter().find(|h| h.part == part).map_or(0.0, |h| {
-        ((x - h.rect.left) / (h.rect.right - h.rect.left).max(1.0)).clamp(0.0, 1.0)
-    })
-}
-
-/// A slider drag in progress, with its value in [0, 1].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Drag {
-    Seek(f32),
-    Volume(f32),
+/// A core rectangle for Direct2D.
+pub fn d2d(r: Rect) -> D2D_RECT_F {
+    rect(r.left, r.top, r.right, r.bottom)
 }
 
 /// What the overlays show besides the screen state.
@@ -100,37 +38,24 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
-    fn timepoint(&self) -> Option<&Timepoint> {
-        self.state.timepoint.as_ref()
+    fn controls(&self) -> Controls<'_> {
+        Controls {
+            state: self.state,
+            full_screen: self.full_screen,
+            can_go_back: self.can_go_back,
+        }
     }
 
-    /// Where the seek knob is, in [0, 1].
     pub fn position(&self) -> f32 {
-        if let Some(Drag::Seek(value)) = self.drag {
-            return value;
-        }
-        self.timepoint()
-            .and_then(|t| t.position_at(self.now_us))
-            .unwrap_or(0.0) as f32
+        overlay::seek_position(self.state.timepoint.as_ref(), self.drag, self.now_us)
     }
 
-    /// The elapsed time shown, under the knob while dragging.
     pub fn elapsed_us(&self) -> Option<i64> {
-        let t = self.timepoint()?;
-        Some(match self.drag {
-            Some(Drag::Seek(value)) if t.length_us > 0 => {
-                (value as f64 * t.length_us as f64) as i64
-            }
-            _ => t.time_at(self.now_us),
-        })
+        overlay::elapsed_us(self.state.timepoint.as_ref(), self.drag, self.now_us)
     }
 
-    /// The volume slider's fill, in [0, 1].
     pub fn volume_level(&self) -> f32 {
-        match self.drag {
-            Some(Drag::Volume(value)) => value,
-            _ => self.state.volume.level,
-        }
+        overlay::volume_level(self.state, self.drag)
     }
 
     /// What decides a redraw while animating: the knob's pixel and the
@@ -143,49 +68,14 @@ impl View<'_> {
     }
 
     pub fn enabled(&self, part: Part) -> bool {
-        let s = self.state;
-        match part {
-            Part::Seek | Part::SkipBack | Part::SkipForward => s.can_seek,
-            Part::Previous => s.can_previous,
-            Part::Next => s.can_next,
-            Part::PlayPause => s.play_pause.enabled,
-            Part::Tracks => !s.audio_tracks.is_empty() || !s.subtitle_tracks.is_empty(),
-            Part::Back => self.can_go_back,
-            Part::More | Part::Mute | Part::Volume | Part::FullScreen => true,
-        }
-    }
-
-    /// The icon a button shows.
-    pub fn icon(&self, part: Part) -> Option<&'static icons::Icon> {
-        Some(match part {
-            Part::Back => &icons::ARROW_LEFT,
-            Part::More => &icons::MORE,
-            Part::Tracks => &icons::SUBTITLES,
-            Part::SkipBack => &icons::BACKWARD_10_SEC,
-            Part::Previous => &icons::PREVIOUS,
-            Part::PlayPause if self.state.play_pause.shows_pause => &icons::PAUSE,
-            Part::PlayPause => &icons::PLAY,
-            Part::Next => &icons::NEXT,
-            Part::SkipForward => &icons::FORWARD_10_SEC,
-            Part::Mute => match self.state.volume.icon {
-                VolumeIcon::Muted => &icons::VOLUME_MUTE,
-                VolumeIcon::Low => &icons::VOLUME_LOW,
-                VolumeIcon::Medium => &icons::VOLUME_MEDIUM,
-                VolumeIcon::High => &icons::VOLUME_HIGH,
-            },
-            Part::FullScreen if self.full_screen => &icons::FULLSCREEN_EXIT,
-            Part::FullScreen => &icons::FULLSCREEN,
-            Part::Seek | Part::Volume => return None,
-        })
+        self.controls().enabled(part)
     }
 
     fn active(&self, part: Part) -> bool {
-        let dragging = match self.drag {
-            Some(Drag::Seek(_)) => Some(Part::Seek),
-            Some(Drag::Volume(_)) => Some(Part::Volume),
-            None => None,
-        };
-        dragging == Some(part) || (dragging.is_none() && self.hover == Some(part))
+        match self.drag {
+            Some(drag) => drag.part() == part,
+            None => self.hover == Some(part),
+        }
     }
 }
 
@@ -227,13 +117,13 @@ pub fn shade(rt: &ID2D1RenderTarget, width: f32, height: f32, top: f32, bottom: 
 
 /// A round button: its icon, white or dimmed, on a light disc while
 /// hovered or pressed.
-pub fn button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit, icon_size: f32) {
-    let Some(icon) = view.icon(hit.part) else {
+pub fn button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit) {
+    let Some(icon) = view.controls().icon(hit.part) else {
         return;
     };
     let enabled = view.enabled(hit.part);
-    let (cx, cy) = hit.center();
-    let size = hit.rect.right - hit.rect.left;
+    let (cx, cy) = hit.rect.center();
+    let size = hit.rect.width();
     if enabled && view.hover == Some(hit.part) {
         let fill = if view.pressed == Some(hit.part) {
             PRESSED
@@ -246,7 +136,7 @@ pub fn button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit, icon
         }
     }
     if let Some(b) = brush(rt, if enabled { FOREGROUND } else { DIMMED }) {
-        let half = icon_size / 2.0;
+        let half = hit.icon / 2.0;
         g.icon(
             rt,
             icon,
@@ -257,14 +147,14 @@ pub fn button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit, icon
 }
 
 /// The play button: white with an orange ring and a dark icon.
-pub fn play_button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit, icon_size: f32) {
-    let Some(icon) = view.icon(hit.part) else {
+pub fn play_button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit) {
+    let Some(icon) = view.controls().icon(hit.part) else {
         return;
     };
     let enabled = view.enabled(hit.part);
-    let (cx, cy) = hit.center();
+    let (cx, cy) = hit.rect.center();
     let ring = 3.0;
-    let radius = (hit.rect.right - hit.rect.left) / 2.0 - ring / 2.0;
+    let radius = hit.rect.width() / 2.0 - ring / 2.0;
     let disc = if enabled && view.hover == Some(hit.part) {
         let v = if view.pressed == Some(hit.part) {
             0.8
@@ -285,7 +175,7 @@ pub fn play_button(rt: &ID2D1RenderTarget, g: &Graphics, view: &View, hit: &Hit,
         }
     }
     if let Some(b) = brush(rt, color(0.0, 0.0, 0.0, if enabled { 1.0 } else { 0.4 })) {
-        let half = icon_size / 2.0;
+        let half = hit.icon / 2.0;
         g.icon(
             rt,
             icon,
@@ -305,7 +195,7 @@ pub fn slider(
     enabled: bool,
     knob_always: bool,
 ) {
-    let track = hit.rect;
+    let track = d2d(hit.rect);
     let radius = (track.bottom - track.top) / 2.0;
     let rounded = |r: D2D_RECT_F| D2D1_ROUNDED_RECT {
         rect: r,
