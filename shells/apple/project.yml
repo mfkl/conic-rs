@@ -1,0 +1,104 @@
+name: Conic
+
+options:
+  bundleIdPrefix: org.videolan
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+packages:
+  ConicCore:
+    path: ../../core/ffi/apple
+
+targets:
+  ConicMac:
+    type: application
+    platform: macOS
+    sources: [Shared, macOS]
+    dependencies:
+      - package: ConicCore
+    info:
+      path: macOS/Info.plist
+      properties:
+        CFBundleName: Conic
+        CFBundleDisplayName: Conic
+        LSApplicationCategoryType: public.app-category.video
+        NSHighResolutionCapable: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Media
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.movie, public.audio]
+    settings:
+      base:
+        PRODUCT_NAME: Conic
+        PRODUCT_BUNDLE_IDENTIFIER: org.videolan.conic
+        ARCHS: arm64
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../../engine/dist/macos-arm64/lib
+        OTHER_LDFLAGS: -lvlc
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+        # Signed ad hoc, not sandboxed: a prototype that opens any path.
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        ENABLE_HARDENED_RUNTIME: NO
+    postBuildScripts:
+      - name: Embed libvlc
+        script: exec "$SRCROOT/scripts/embed-libvlc-macos.sh"
+        basedOnDependencyAnalysis: false
+
+  ConicIOS:
+    type: application
+    platform: iOS
+    sources: [Shared, iOS]
+    dependencies:
+      - package: ConicCore
+      - framework: ../../engine/dist/ios/VLCKit.xcframework
+        embed: true
+        codeSign: true
+    info:
+      path: iOS/Info.plist
+      properties:
+        CFBundleName: Conic
+        CFBundleDisplayName: Conic
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_NAME: Conic
+        PRODUCT_BUNDLE_IDENTIFIER: org.videolan.conic
+        TARGETED_DEVICE_FAMILY: "1,2"
+        # The core's simulator library is arm64 only.
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+
+schemes:
+  ConicMac:
+    build:
+      targets:
+        ConicMac: all
+    run:
+      config: Debug
+  ConicIOS:
+    build:
+      targets:
+        ConicIOS: all
+    run:
+      config: Debug

@@ -16,8 +16,8 @@ menus and dialogs are standard platform controls.
 | --- | --- | --- | --- | --- | --- |
 | Windows 7+ | Win32, Direct2D for the controls over the video | Rust | Direct crate dependency | Child `HWND` | Proof of concept |
 | Android 6+ | Jetpack Compose | Kotlin | UniFFI Kotlin bindings (`.aar`), plus one JNI call for the surface | `SurfaceView` (`ANativeWindow`) | Proof of concept |
-| iOS | SwiftUI, UIKit for the video view | Swift | UniFFI Swift bindings (xcframework) | `UIView` | Planned (mobile) |
-| macOS | SwiftUI, AppKit for video, full screen and menus | Swift | UniFFI Swift bindings (xcframework) | `NSView` | Planned (desktop) |
+| iOS | SwiftUI, UIKit for the video view | Swift | UniFFI Swift bindings (xcframework) | `UIView` | Proof of concept (simulator) |
+| macOS | SwiftUI, AppKit for video, full screen and menus | Swift | UniFFI Swift bindings (xcframework) | `NSView` | Proof of concept |
 | Linux | GTK4 + libadwaita (gtk4-rs) | Rust | Direct crate dependency | GTK widget | Planned (desktop) |
 
 TV platforms are out of scope for the first release.
@@ -102,6 +102,7 @@ engine/          libvlc pins and fetch script
 core/            Rust workspace: vlc-sys, platform, icons, library, player, presenters, ffi
 shells/windows/  Win32 app
 shells/android/  Compose app
+shells/apple/    SwiftUI apps for macOS and iOS (XcodeGen)
 ```
 
 ## Credits
