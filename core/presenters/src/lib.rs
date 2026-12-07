@@ -9,6 +9,7 @@ pub mod chrome;
 pub mod folder;
 pub mod format;
 pub mod labels;
+pub mod overlay;
 pub mod player;
 
 pub mod desktop;

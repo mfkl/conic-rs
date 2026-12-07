@@ -20,10 +20,10 @@ use player::vlc::{VideoOutput, VlcClock, VlcEngine, VlcOptions};
 use presenters::desktop::{
     Key, KeyAction, KeyContext, Modifiers, Navigator, Screen, key_action, labels,
 };
+use presenters::overlay::{self, CONTROL_BAR_HEIGHT, Drag, Hit, Part, TOP_BAR_HEIGHT};
 use presenters::{ChromeInput, ChromeVisibility};
 use presenters::{
     FolderPresenter, PlaybackStatus, PlayerIntent, PlayerPresenter, PlayerScreenState, TrackOption,
-    volume_percent,
 };
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -57,7 +57,7 @@ use crate::bar;
 use crate::gfx::Graphics;
 use crate::layered::LayeredSurface;
 use crate::list::FolderList;
-use crate::overlay::{self, Drag, Hit, Part, View};
+use crate::overlay::View;
 use crate::top;
 use crate::win;
 
@@ -740,7 +740,7 @@ impl App {
             let mut origin = POINT::default();
             let _ = ClientToScreen(self.main, &mut origin);
             let px = |dip: f32| ((dip * self.dpi() / 96.0).round() as i32).min(rc.bottom);
-            let (top_h, bar_h) = (px(top::HEIGHT), px(bar::HEIGHT));
+            let (top_h, bar_h) = (px(TOP_BAR_HEIGHT), px(CONTROL_BAR_HEIGHT));
             let place = |side: Side, top: i32, bottom: i32| {
                 let mut ui = self.overlay(side).ui.borrow_mut();
                 ui.bounds = RECT {
@@ -782,8 +782,8 @@ impl App {
     fn hits(&self, side: Side) -> Vec<Hit> {
         let (width, _) = self.overlay_width(side);
         match side {
-            Side::Top => top::hits(width, self.nav.borrow().can_go_back()),
-            Side::Bottom => bar::hits(width),
+            Side::Top => overlay::top_bar(width, self.nav.borrow().can_go_back()).hits,
+            Side::Bottom => overlay::control_bar(width, true).hits,
         }
     }
 
@@ -996,14 +996,12 @@ impl App {
                 let r = self.part_on_screen(side, part);
                 self.tracks_menu(r.left, r.top);
             }
-            Part::SkipBack => self.send(PlayerIntent::Skip { forward: false }),
-            Part::SkipForward => self.send(PlayerIntent::Skip { forward: true }),
-            Part::Previous => self.send(PlayerIntent::Previous),
-            Part::Next => self.send(PlayerIntent::Next),
-            Part::PlayPause => self.send(PlayerIntent::PlayPause),
-            Part::Mute => self.send(PlayerIntent::ToggleMute),
             Part::FullScreen => self.toggle_full_screen(),
-            Part::Seek | Part::Volume => {}
+            part => {
+                if let Some(intent) = overlay::press(part) {
+                    self.send(intent);
+                }
+            }
         }
     }
 
@@ -1023,21 +1021,17 @@ impl App {
         }
     }
 
-    /// Follow a slider drag to `x` (DIPs); the volume changes as it goes,
-    /// the seek waits for the release.
-    fn drag_to(&self, hits: &[Hit], x: f32) {
-        let drag = match self.drag.get() {
-            Some(Drag::Seek(_)) => Drag::Seek(overlay::slider_value(hits, Part::Seek, x)),
-            Some(Drag::Volume(_)) => {
-                let level = overlay::slider_value(hits, Part::Volume, x);
-                self.send(PlayerIntent::SetVolume {
-                    percent: volume_percent(level),
-                });
-                Drag::Volume(level)
-            }
-            None => return,
+    /// Follow a drag of the slider `part` to `x` (DIPs).
+    fn drag_to(&self, hits: &[Hit], part: Part, x: f32) {
+        let Some(track) = hits.iter().find(|h| h.part == part) else {
+            return;
         };
-        self.drag.set(Some(drag));
+        if let Some((drag, intent)) = Drag::to(part, overlay::slider_value(track.rect, x)) {
+            self.drag.set(Some(drag));
+            if let Some(intent) = intent {
+                self.send(intent);
+            }
+        }
     }
 
     fn overlay_move(&self, side: Side, x: i32, y: i32) {
@@ -1045,7 +1039,9 @@ impl App {
         let (_, s) = self.overlay_width(side);
         let (x, y) = (x as f32 / s, y as f32 / s);
         let hits = self.hits(side);
-        self.drag_to(&hits, x);
+        if let Some(drag) = self.drag.get() {
+            self.drag_to(&hits, drag.part(), x);
+        }
         let track = {
             let mut ui = self.overlay(side).ui.borrow_mut();
             ui.hover = overlay::hit_at(&hits, x, y);
@@ -1075,14 +1071,7 @@ impl App {
         // SAFETY: our own window.
         unsafe { SetCapture(self.overlay(side).hwnd) };
         match part {
-            Some(Part::Seek) if enabled => {
-                self.drag.set(Some(Drag::Seek(0.0)));
-                self.drag_to(&hits, x);
-            }
-            Some(Part::Volume) if enabled => {
-                self.drag.set(Some(Drag::Volume(0.0)));
-                self.drag_to(&hits, x);
-            }
+            Some(part @ (Part::Seek | Part::Volume)) if enabled => self.drag_to(&hits, part, x),
             part => self.overlay(side).ui.borrow_mut().pressed = part,
         }
         self.update_chrome(now_us());
@@ -1098,17 +1087,10 @@ impl App {
         }
         let drag = self.drag.take();
         let pressed = self.overlay(side).ui.borrow_mut().pressed.take();
-        if let Some(Drag::Seek(position)) = drag {
-            let length = self
-                .state
-                .borrow()
-                .as_ref()
-                .and_then(|s| s.timepoint)
-                .map_or(0, |t| t.length_us);
-            if length > 0 {
-                self.send(PlayerIntent::SeekTo {
-                    time_us: (position as f64 * length as f64) as i64,
-                });
+        if let Some(drag) = drag {
+            let intent = self.state.borrow().as_ref().and_then(|s| drag.end(s));
+            if let Some(intent) = intent {
+                self.send(intent);
             }
         } else if let Some(part) = pressed
             && overlay::hit_at(&self.hits(side), x, y) == Some(part)

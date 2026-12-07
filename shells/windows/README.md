@@ -86,12 +86,10 @@ in `core/presenters/src/chrome.rs`, with its tests.
   window; libvlc's own mouse and key handling is off. The presenter calls
   back on the player thread; the callback stores the latest state and posts
   `WM_APP + 1` to the main window, which reads it on the UI thread.
-- `top.rs`, `bar.rs`: the two overlays' layouts and drawing, after
-  conic's and VLC 4's: back, title and menu at the top; times, an
-  edge-to-edge seek bar, tracks, the transport centered on the window, mute,
-  volume and full screen at the bottom. A narrow bar drops the volume slider,
-  then the 10 s skips.
-- `overlay.rs`: what both overlays share: their parts, hit testing, and
+- `top.rs`, `bar.rs`: the two overlays' drawing. Where each control is,
+  what it shows and what it does come from the core
+  (`presenters::overlay`), shared with the Apple shells.
+- `overlay.rs`: what both overlays share: the view they draw from, and
   drawing buttons and sliders.
 - `layered.rs`: each overlay is an owned, non-activating layered popup over
   the video, drawn with Direct2D into a 32-bit DIB and shown with
